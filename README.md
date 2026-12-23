@@ -15,13 +15,14 @@ Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Bac
 
 ## Installation
 
-Add `wayland_shm` to your Blood package (targets Blood `v0.0.19`):
+Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.19`):
 
 ```sh
+blood pkg add --allow-ffi --allow-callback blood_ui_live_relayout_cb ui
 blood pkg add --name wayland_shm --caps Fs,Clock,Env --allow-ffi github:adonm/blood-wayland-shm@v0.1.0
 ```
 
-Or declare it in `package.blood` (note: downstream packages that also use `ui` directly must grant `ui` its FFI & callback permissions):
+Or declare both directly in `package.blood`:
 
 ```blood
 Package {
@@ -42,6 +43,14 @@ Package {
         }
     ]
 }
+```
+
+If your package depends only on `wayland_shm` (without a direct `ui` dependency), grant transitive FFI authority to `ui` in `package.blood` (or `workspace.blood`):
+
+```blood
+grants: [
+    Grant { via: ["wayland_shm", "ui"], allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+]
 ```
 
 ## Quickstart
