@@ -1,0 +1,555 @@
+/// Tests and performance benchmarks for rich CSS 2D BGRA8 raster primitives in `css_primitives.blood`.
+namespace wayland_shm
+
+priv fn make_bg_fb(w: u32, h: u32, r: u8, g: u8, b: u8) -> Vec<u8> {
+    let fb: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+    fill_solid_rect_fast(mut fb, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), r, g, b, 255u8)
+    fb
+}
+
+test "css_primitives: linear gradient 0deg, 90deg, 180deg, 270deg, 45deg, multi-stop, rounded, and clipped" {
+    let w: u32 = 200u32
+    let h: u32 = 120u32
+    let full = DamageRect.full(w, h)
+    let red = argb(255u8, 0u8, 0u8, 255u8)
+    let green = argb(0u8, 255u8, 0u8, 255u8)
+    let blue = argb(0u8, 0u8, 255u8, 255u8)
+
+    // 1. 0deg (CSS: to top -> bottom is red, top is blue)
+    let fb0 = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    let stops2: [GradientStop; 2] = [
+        GradientStop { pos: 0.0, color: red },
+        GradientStop { pos: 1.0, color: blue },
+    ]
+    fill_linear_gradient_rect(mut fb0, w, h, 10.0, 10.0, 100.0, 100.0, 0.0, stops2, 0.0, full)
+    let p_top = px_bgra(fb0, w, 60u32, 11u32)
+    let p_mid = px_bgra(fb0, w, 60u32, 60u32)
+    let p_bot = px_bgra(fb0, w, 60u32, 108u32)
+    assert p_top[0u64] > 235u8 && p_top[2u64] < 20u8
+    assert p_bot[2u64] > 235u8 && p_bot[0u64] < 20u8
+    assert abs_diff_u8(p_mid[0u64], 128u8) <= 6u8 && abs_diff_u8(p_mid[2u64], 128u8) <= 6u8
+
+    // 2. 180deg (CSS: to bottom -> top is red, bottom is blue)
+    let fb180 = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    fill_linear_gradient_rect(mut fb180, w, h, 10.0, 10.0, 100.0, 100.0, 180.0, stops2, 0.0, full)
+    let p180_top = px_bgra(fb180, w, 60u32, 11u32)
+    let p180_bot = px_bgra(fb180, w, 60u32, 108u32)
+    assert p180_top[2u64] > 235u8 && p180_top[0u64] < 20u8
+    assert p180_bot[0u64] > 235u8 && p180_bot[2u64] < 20u8
+
+    // 3. 90deg (CSS: to right -> left is red, mid is green, right is blue) + 3-stop
+    let stops3: [GradientStop; 3] = [
+        GradientStop { pos: 0.0, color: red },
+        GradientStop { pos: 0.5, color: green },
+        GradientStop { pos: 1.0, color: blue },
+    ]
+    let fb90 = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    fill_linear_gradient_rect(mut fb90, w, h, 10.0, 10.0, 100.0, 60.0, 90.0, stops3, 0.0, full)
+    let p90_l = px_bgra(fb90, w, 11u32, 40u32)
+    let p90_m = px_bgra(fb90, w, 60u32, 40u32)
+    let p90_r = px_bgra(fb90, w, 108u32, 40u32)
+    assert p90_l[2u64] > 235u8 && p90_l[1u64] < 20u8
+    assert p90_m[1u64] > 235u8 && p90_m[2u64] < 20u8 && p90_m[0u64] < 20u8
+    assert p90_r[0u64] > 235u8 && p90_r[1u64] < 20u8
+
+    // 4. 270deg (CSS: to left -> right is red, left is blue)
+    let fb270 = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    fill_linear_gradient_rect(mut fb270, w, h, 10.0, 10.0, 100.0, 60.0, 270.0, stops2, 0.0, full)
+    let p270_l = px_bgra(fb270, w, 11u32, 40u32)
+    let p270_r = px_bgra(fb270, w, 108u32, 40u32)
+    assert p270_l[0u64] > 235u8 && p270_l[2u64] < 20u8
+    assert p270_r[2u64] > 235u8 && p270_r[0u64] < 20u8
+
+    // 5. 45deg (CSS: to top-right -> bottom-left is red, center is green, top-right is blue) + rounded corners
+    let fb45 = make_bg_fb(w, h, 20u8, 20u8, 20u8)
+    fill_linear_gradient_rect(mut fb45, w, h, 20.0, 10.0, 100.0, 100.0, 45.0, stops3, 18.0, full)
+    // Outer corner (20, 10) clipped by radius 18 -> background stays (20, 20, 20)
+    let p45_corner = px_bgra(fb45, w, 20u32, 10u32)
+    assert p45_corner[0u64] == 20u8 && p45_corner[1u64] == 20u8 && p45_corner[2u64] == 20u8
+    // Near bottom-left interior (32, 98) -> red-dominant
+    let p45_bl = px_bgra(fb45, w, 32u32, 98u32)
+    assert p45_bl[2u64] > p45_bl[0u64] + 100u8
+    // Center (70, 60) -> green-dominant
+    let p45_c = px_bgra(fb45, w, 70u32, 60u32)
+    assert p45_c[1u64] > 220u8
+    // Near top-right interior (108, 22) -> blue-dominant
+    let p45_tr = px_bgra(fb45, w, 108u32, 22u32)
+    assert p45_tr[0u64] > p45_tr[2u64] + 100u8
+
+    // 6. Clip rect enforcement: pixels outside clip stay untouched
+    let fb_clip = make_bg_fb(w, h, 10u8, 10u8, 10u8)
+    let clip = DamageRect { x: 40, y: 20, w: 40, h: 40 }
+    fill_linear_gradient_rect(mut fb_clip, w, h, 10.0, 10.0, 120.0, 80.0, 90.0, stops2, 0.0, clip)
+    let p_out = px_bgra(fb_clip, w, 20u32, 30u32)
+    assert p_out[0u64] == 10u8 && p_out[1u64] == 10u8 && p_out[2u64] == 10u8
+    let p_in = px_bgra(fb_clip, w, 50u32, 30u32)
+    assert p_in[2u64] > 100u8 || p_in[0u64] > 100u8
+}
+
+test "css_primitives: radial gradient center, mid-ring, corner, off-center, semi-transparent, and rounded" {
+    let w: u32 = 200u32
+    let h: u32 = 160u32
+    let full = DamageRect.full(w, h)
+    let white = argb(255u8, 255u8, 255u8, 255u8)
+    let orange = argb(255u8, 128u8, 0u8, 255u8)
+    let royal = argb(10u8, 20u8, 220u8, 255u8)
+
+    let stops: [GradientStop; 3] = [
+        GradientStop { pos: 0.0, color: white },
+        GradientStop { pos: 0.5, color: orange },
+        GradientStop { pos: 1.0, color: royal },
+    ]
+    let fb = make_bg_fb(w, h, 30u8, 30u8, 30u8)
+    fill_radial_gradient_rect(mut fb, w, h, 20.0, 20.0, 120.0, 120.0, 50.0, 50.0, stops, 20.0, full)
+
+    // Center (80, 80) -> white
+    let p_center = px_bgra(fb, w, 80u32, 80u32)
+    assert p_center[2u64] > 240u8 && p_center[1u64] > 240u8 && p_center[0u64] > 240u8
+    // Mid-ring (~42px right of center = 50% of farthest-corner radius ~84.8px -> orange)
+    let p_mid = px_bgra(fb, w, 122u32, 80u32)
+    assert p_mid[2u64] > 220u8 && p_mid[1u64] > 90u8 && p_mid[1u64] < 170u8 && p_mid[0u64] < 40u8
+    // Near edge inside rounded corner (130, 130) -> approaching royal blue
+    let p_edge = px_bgra(fb, w, 130u32, 130u32)
+    assert p_edge[0u64] > p_edge[2u64] + 40u8
+    // Clipped rounded corner (20, 20) -> background (30, 30, 30)
+    let p_corner = px_bgra(fb, w, 20u32, 20u32)
+    assert p_corner[0u64] == 30u8 && p_corner[1u64] == 30u8 && p_corner[2u64] == 30u8
+
+    // Off-center semi-transparent radial glow (25%, 25%) blended over white background
+    let fb_alpha = make_bg_fb(w, h, 240u8, 240u8, 240u8)
+    let glow_stops: [GradientStop; 2] = [
+        GradientStop { pos: 0.0, color: argb(255u8, 0u8, 0u8, 180u8) },
+        GradientStop { pos: 1.0, color: argb(255u8, 0u8, 0u8, 0u8) },
+    ]
+    fill_radial_gradient_rect(mut fb_alpha, w, h, 10.0, 10.0, 100.0, 100.0, 25.0, 25.0, glow_stops, 0.0, full)
+    // Peak glow at (35, 35): red stays high, green/blue darkened by alpha blend
+    let p_peak = px_bgra(fb_alpha, w, 35u32, 35u32)
+    assert p_peak[2u64] > 235u8 && p_peak[1u64] < 100u8
+    // Far bottom-right (108, 108): nearly untouched white background
+    let p_far = px_bgra(fb_alpha, w, 108u32, 108u32)
+    assert p_far[1u64] > 220u8 && p_far[0u64] > 220u8
+}
+
+test "css_primitives: outset and inset box-shadow verify center, edge, blur falloff, spread, and clip" {
+    let w: u32 = 220u32
+    let h: u32 = 160u32
+    let full = DamageRect.full(w, h)
+    let sh_col = argb(0u8, 0u8, 0u8, 180u8)
+
+    // 1. Outset box-shadow on card (50, 40, 100, 60), offset (0, 8), blur 16, spread 2, radius 10
+    let fb_out = make_bg_fb(w, h, 240u8, 240u8, 240u8)
+    fill_box_shadow(mut fb_out, w, h, 50.0, 40.0, 100.0, 60.0, 0.0, 8.0, 16.0, 2.0, 10.0, sh_col, false, full)
+
+    // Element interior (100, 70) MUST be completely untouched (occluded interior skipped!)
+    let p_center = px_bgra(fb_out, w, 100u32, 70u32)
+    assert p_center[0u64] == 240u8 && p_center[1u64] == 240u8 && p_center[2u64] == 240u8
+
+    // Monotonic Gaussian falloff below the bottom edge (y = 102, 108, 114, 124, 145)
+    let p_near = px_bgra(fb_out, w, 100u32, 102u32)[0u64]
+    let p_edge = px_bgra(fb_out, w, 100u32, 110u32)[0u64]
+    let p_tail = px_bgra(fb_out, w, 100u32, 118u32)[0u64]
+    let p_far = px_bgra(fb_out, w, 100u32, 145u32)[0u64]
+    assert p_near < 140u8
+    assert p_near < p_edge
+    assert p_edge < p_tail
+    assert p_tail < p_far
+    assert p_far == 240u8
+
+    // 2. Inset box-shadow on card (40, 30, 120, 80), offset (0, 4), blur 12, spread 2, radius 10
+    let fb_in = make_bg_fb(w, h, 240u8, 240u8, 240u8)
+    fill_box_shadow(mut fb_in, w, h, 40.0, 30.0, 120.0, 80.0, 0.0, 4.0, 12.0, 2.0, 10.0, sh_col, true, full)
+
+    // Outside element box (100, 20) MUST be completely untouched!
+    let pi_out = px_bgra(fb_in, w, 100u32, 20u32)
+    assert pi_out[0u64] == 240u8 && pi_out[1u64] == 240u8 && pi_out[2u64] == 240u8
+
+    // Just inside top edge (100, 32) is strongly darkened by inset shadow
+    let pi_top = px_bgra(fb_in, w, 100u32, 32u32)[0u64]
+    let pi_mid_top = px_bgra(fb_in, w, 100u32, 39u32)[0u64]
+    let pi_center = px_bgra(fb_in, w, 100u32, 72u32)[0u64]
+    assert pi_top < 150u8
+    assert pi_top < pi_mid_top
+    assert pi_mid_top < pi_center
+    assert pi_center == 240u8
+
+    // 3. Clip rect cuts off outset shadow strictly at clip boundary
+    let fb_cl = make_bg_fb(w, h, 240u8, 240u8, 240u8)
+    let clip = DamageRect { x: 0, y: 0, w: 220, h: 108 }
+    fill_box_shadow(mut fb_cl, w, h, 50.0, 40.0, 100.0, 60.0, 0.0, 8.0, 16.0, 2.0, 8.0, sh_col, false, clip)
+    assert px_bgra(fb_cl, w, 100u32, 104u32)[0u64] < 180u8
+    assert px_bgra(fb_cl, w, 100u32, 110u32)[0u64] == 240u8
+}
+
+test "css_primitives: per-corner rounded rect fill and solid/dashed/dotted/double borders" {
+    let w: u32 = 200u32
+    let h: u32 = 140u32
+    let full = DamageRect.full(w, h)
+    let fill_c = argb(40u8, 120u8, 220u8, 255u8)
+    let brd_c = argb(230u8, 60u8, 40u8, 255u8)
+
+    // 1. Asymmetric per-corner radii: TL=24, TR=0, BR=16, BL=0
+    let asym = CornerRadii { tl: 24.0, tr: 0.0, br: 16.0, bl: 0.0 }
+    let fb_rc = make_bg_fb(w, h, 15u8, 15u8, 15u8)
+    fill_rounded_rect_corners(mut fb_rc, w, h, 20.0, 20.0, 140.0, 80.0, asym, fill_c, full)
+
+    // TL outer corner (21, 21) is clipped out by radius 24 -> bg
+    assert px_bgra(fb_rc, w, 21u32, 21u32)[0u64] == 15u8
+    // TR outer corner (158, 21) has radius 0 -> filled blue!
+    assert px_bgra(fb_rc, w, 158u32, 21u32)[0u64] == 220u8
+    // BR outer corner (158, 98) is clipped out by radius 16 -> bg
+    assert px_bgra(fb_rc, w, 158u32, 98u32)[0u64] == 15u8
+    // BL outer corner (21, 98) has radius 0 -> filled blue!
+    assert px_bgra(fb_rc, w, 21u32, 98u32)[0u64] == 220u8
+    // Center (90, 60) -> filled blue!
+    assert px_bgra(fb_rc, w, 90u32, 60u32)[0u64] == 220u8
+
+    // 2. Dashed border on rounded rect -> top edge alternates painted dashes and background gaps!
+    let fb_dash = make_bg_fb(w, h, 20u8, 20u8, 20u8)
+    stroke_rounded_rect_styled(mut fb_dash, w, h, 20.0, 20.0, 140.0, 80.0, 3.0, asym, .Dashed, brd_c, full)
+    let dash_on: u64 = 0u64
+    let dash_off: u64 = 0u64
+    let dash_transitions: u64 = 0u64
+    let prev_lit = false
+    for tx in 46u32..154u32 {
+        let lit = px_bgra(fb_dash, w, tx, 21u32)[2u64] > 120u8
+        if lit { dash_on += 1u64 } else { dash_off += 1u64 }
+        if tx > 46u32 && lit != prev_lit { dash_transitions += 1u64 }
+        prev_lit = lit
+    }
+    assert dash_on > 30u64 && dash_off > 20u64 && dash_transitions >= 6u64
+    // Interior center stays untouched!
+    assert px_bgra(fb_dash, w, 90u32, 60u32)[2u64] == 20u8
+
+    // 3. Dotted border -> top edge has distinct periodic dots & gaps
+    let fb_dot = make_bg_fb(w, h, 20u8, 20u8, 20u8)
+    stroke_rounded_rect_styled(mut fb_dot, w, h, 20.0, 20.0, 140.0, 80.0, 4.0, CornerRadii.uniform(12.0), .Dotted, brd_c, full)
+    let dot_on: u64 = 0u64
+    let dot_off: u64 = 0u64
+    let dot_transitions: u64 = 0u64
+    let prev_dot = false
+    for tx in 36u32..144u32 {
+        let lit = px_bgra(fb_dot, w, tx, 22u32)[2u64] > 120u8
+        if lit { dot_on += 1u64 } else { dot_off += 1u64 }
+        if tx > 36u32 && lit != prev_dot { dot_transitions += 1u64 }
+        prev_dot = lit
+    }
+    assert dot_on > 20u64 && dot_off > 20u64 && dot_transitions >= 12u64
+    assert px_bgra(fb_dot, w, 90u32, 60u32)[2u64] == 20u8
+
+    // 4. Double border (6px wide -> outer 2px line, 2px middle gap, inner 2px line) on rounded rect
+    let fb_dbl = make_bg_fb(w, h, 20u8, 20u8, 20u8)
+    stroke_rounded_rect_styled(mut fb_dbl, w, h, 20.0, 20.0, 140.0, 80.0, 6.0, CornerRadii.uniform(12.0), .Double, brd_c, full)
+    // Top outer line at y=20 -> red; middle gap at y=23 -> dark bg; inner line at y=25 -> red!
+    assert px_bgra(fb_dbl, w, 90u32, 20u32)[2u64] > 180u8
+    assert px_bgra(fb_dbl, w, 90u32, 23u32)[2u64] < 40u8
+    assert px_bgra(fb_dbl, w, 90u32, 25u32)[2u64] > 180u8
+
+    // 5. bgra_to_rgba SIMD helper swaps R and B channels cleanly
+    let rgba = bgra_to_rgba(fb_rc.view_of()[0u64..16u64])
+    assert rgba.len() == 16u64
+    let px_bgra_0 = px_bgra(fb_rc, w, 90u32, 60u32)
+    let rgba_one = bgra_to_rgba([px_bgra_0[0u64], px_bgra_0[1u64], px_bgra_0[2u64], px_bgra_0[3u64]])
+    assert rgba_one[0u64] == 40u8 && rgba_one[1u64] == 120u8 && rgba_one[2u64] == 220u8 && rgba_one[3u64] == 255u8
+}
+
+test "css_primitives: benchmark gradients, shadows, and styled borders at 1220x820" {
+    provide { std.sys.Host, WaylandShm } {
+        let w: u32 = 1220u32
+        let h: u32 = 820u32
+        let full = DamageRect.full(w, h)
+        let fb = make_bg_fb(w, h, 24u8, 26u8, 32u8)
+
+        let lin_stops: [GradientStop; 3] = [
+            GradientStop { pos: 0.0, color: argb(40u8, 90u8, 220u8, 255u8) },
+            GradientStop { pos: 0.5, color: argb(120u8, 60u8, 200u8, 255u8) },
+            GradientStop { pos: 1.0, color: argb(220u8, 80u8, 120u8, 255u8) },
+        ]
+        let rad_stops: [GradientStop; 2] = [
+            GradientStop { pos: 0.0, color: argb(255u8, 220u8, 140u8, 255u8) },
+            GradientStop { pos: 1.0, color: argb(40u8, 60u8, 140u8, 255u8) },
+        ]
+        let sh_col = argb(0u8, 0u8, 0u8, 96u8)
+        let brd_col = argb(180u8, 200u8, 240u8, 255u8)
+        let asym = CornerRadii { tl: 16.0, tr: 16.0, br: 8.0, bl: 8.0 }
+
+        // Warmup
+        fill_linear_gradient_rect(mut fb, w, h, 0.0, 0.0, 1220.0, 820.0, 180.0, lin_stops, 0.0, full)
+
+        // 1. Axis-aligned 180deg fullscreen 1220x820 linear gradient (10 iters)
+        let t0 = WaylandShm.now_ns()
+        for _ in 0u64..10u64 {
+            fill_linear_gradient_rect(mut fb, w, h, 0.0, 0.0, 1220.0, 820.0, 180.0, lin_stops, 0.0, full)
+        }
+        let t1 = WaylandShm.now_ns()
+
+        // 2. Axis-aligned 90deg fullscreen 1220x820 linear gradient (10 iters)
+        for _ in 0u64..10u64 {
+            fill_linear_gradient_rect(mut fb, w, h, 0.0, 0.0, 1220.0, 820.0, 90.0, lin_stops, 0.0, full)
+        }
+        let t2 = WaylandShm.now_ns()
+
+        // 3. Angled 45deg 400x240 rounded linear gradient (10 iters)
+        for _ in 0u64..10u64 {
+            fill_linear_gradient_rect(mut fb, w, h, 100.0, 100.0, 400.0, 240.0, 45.0, lin_stops, 16.0, full)
+        }
+        let t3 = WaylandShm.now_ns()
+
+        // 4. Radial 400x240 rounded gradient (10 iters)
+        for _ in 0u64..10u64 {
+            fill_radial_gradient_rect(mut fb, w, h, 560.0, 100.0, 400.0, 240.0, 50.0, 50.0, rad_stops, 16.0, full)
+        }
+        let t4 = WaylandShm.now_ns()
+
+        // 5. Outset box-shadow on 400x240 card, blur=16, offset=(0, 8), spread=2 (10 iters)
+        for _ in 0u64..10u64 {
+            fill_box_shadow(mut fb, w, h, 100.0, 400.0, 400.0, 240.0, 0.0, 8.0, 16.0, 2.0, 12.0, sh_col, false, full)
+        }
+        let t5 = WaylandShm.now_ns()
+
+        // 6. Inset box-shadow on 400x240 card, blur=16, offset=(0, 4), spread=2 (10 iters)
+        for _ in 0u64..10u64 {
+            fill_box_shadow(mut fb, w, h, 560.0, 400.0, 400.0, 240.0, 0.0, 4.0, 16.0, 2.0, 12.0, sh_col, true, full)
+        }
+        let t6 = WaylandShm.now_ns()
+
+        // 7. Dashed rounded border on 400x240 card (10 iters)
+        for _ in 0u64..10u64 {
+            stroke_rounded_rect_styled(mut fb, w, h, 100.0, 400.0, 400.0, 240.0, 3.0, asym, .Dashed, brd_col, full)
+        }
+        let t7 = WaylandShm.now_ns()
+
+        // 8. Dotted rounded border on 400x240 card (10 iters)
+        for _ in 0u64..10u64 {
+            stroke_rounded_rect_styled(mut fb, w, h, 100.0, 400.0, 400.0, 240.0, 4.0, asym, .Dotted, brd_col, full)
+        }
+        let t8 = WaylandShm.now_ns()
+
+        // 9. Per-corner rounded rect fill 400x240 (10 iters)
+        for _ in 0u64..10u64 {
+            fill_rounded_rect_corners(mut fb, w, h, 100.0, 400.0, 400.0, 240.0, asym, argb(40u8, 80u8, 160u8, 255u8), full)
+        }
+        let t9 = WaylandShm.now_ns()
+
+        let lin180_us = (t1 - t0) / 10_000u64
+        let lin90_us = (t2 - t1) / 10_000u64
+        let lin45_us = (t3 - t2) / 10_000u64
+        let rad_us = (t4 - t3) / 10_000u64
+        let out_sh_us = (t5 - t4) / 10_000u64
+        let in_sh_us = (t6 - t5) / 10_000u64
+        let dash_us = (t7 - t6) / 10_000u64
+        let dot_us = (t8 - t7) / 10_000u64
+        let rrect_us = (t9 - t8) / 10_000u64
+
+        assert lin180_us < 10_000u64
+        assert lin90_us < 10_000u64
+        assert lin45_us < 10_000u64
+        assert rad_us < 10_000u64
+        assert out_sh_us < 10_000u64
+        assert in_sh_us < 10_000u64
+        assert dash_us < 10_000u64
+        assert dot_us < 10_000u64
+        assert rrect_us < 10_000u64
+    }
+}
+
+/// Brute-force per-pixel SDF reference for `fill_box_shadow` (no core skip, no 1D SIMD strip fast path).
+priv fn box_shadow_reference(
+    mut fb: Vec<u8>,
+    fb_w: u32,
+    fb_h: u32,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    ox: f32,
+    oy: f32,
+    blur: f32,
+    spread: f32,
+    radius: f32,
+    color: u32,
+    inset: bool,
+) {
+    let cr = argb_r(color)
+    let cg = argb_g(color)
+    let cb = argb_b(color)
+    let ca = argb_a(color)
+    let hx = w * 0.5
+    let hy = h * 0.5
+    let elem_cx = x + hx
+    let elem_cy = y + hy
+    let elem_r = min_f32(radius, min_f32(hx, hy))
+    let sigma = blur * 0.5
+    let inv_sqrt2_sigma = if sigma > 0.01 { 1.0 / (1.41421356 * sigma) } else { 0.0 }
+    let stride = fb_w.to_u64() * 4u64
+
+    if inset {
+        let hole_w = w - 2.0 * spread
+        let hole_h = h - 2.0 * spread
+        let hole_hx = hole_w * 0.5
+        let hole_hy = hole_h * 0.5
+        let hole_cx = x + ox + spread + hole_hx
+        let hole_cy = y + oy + spread + hole_hy
+        let hole_r = clamp_f32(elem_r - spread, 0.0, min_f32(hole_hx, hole_hy))
+        for py in 0u32..fb_h {
+            let pt_y = py.to_f32() + 0.5
+            let row = py.to_u64() * stride
+            for px in 0u32..fb_w {
+                let pt_x = px.to_f32() + 0.5
+                let in_mask = ui.clamp01(0.5 - sdf_rrect(pt_x - elem_cx, pt_y - elem_cy, hx, hy, elem_r, false))
+                if in_mask > 0.0005 {
+                    let d_hole = sdf_rrect(pt_x - hole_cx, pt_y - hole_cy, hole_hx, hole_hy, hole_r, false)
+                    let a8 = scale_u8_cov(ca, inset_shadow_alpha(d_hole, sigma, inv_sqrt2_sigma) * in_mask)
+                    if a8 > 0u8 {
+                        blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8)
+                    }
+                }
+            }
+        }
+        return
+    }
+
+    let sw = w + 2.0 * spread
+    let sh = h + 2.0 * spread
+    let sh_hx = sw * 0.5
+    let sh_hy = sh * 0.5
+    let sh_cx = x + ox - spread + sh_hx
+    let sh_cy = y + oy - spread + sh_hy
+    let sr_raw = if spread >= 0.0 {
+        if elem_r > 0.0 { elem_r + spread } else { 0.0 }
+    } else {
+        max_f32(elem_r + spread, 0.0)
+    }
+    let sh_r = min_f32(sr_raw, min_f32(sh_hx, sh_hy))
+    for py in 0u32..fb_h {
+        let pt_y = py.to_f32() + 0.5
+        let row = py.to_u64() * stride
+        for px in 0u32..fb_w {
+            let pt_x = px.to_f32() + 0.5
+            let out_mask = ui.clamp01(0.5 + sdf_rrect(pt_x - elem_cx, pt_y - elem_cy, hx, hy, elem_r, false))
+            if out_mask > 0.0005 {
+                let d_sh = sdf_rrect(pt_x - sh_cx, pt_y - sh_cy, sh_hx, sh_hy, sh_r, false)
+                let a8 = scale_u8_cov(ca, outset_shadow_alpha(d_sh, sigma, inv_sqrt2_sigma) * out_mask)
+                if a8 > 0u8 {
+                    blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8)
+                }
+            }
+        }
+    }
+}
+
+test "css_primitives: outset and inset box-shadow fast paths match brute-force SDF reference" {
+    let w: u32 = 160u32
+    let h: u32 = 120u32
+    let full = DamageRect.full(w, h)
+    let sh_col = argb(10u8, 20u8, 40u8, 160u8)
+
+    // Outset parity
+    let fb_out_fast = make_bg_fb(w, h, 220u8, 230u8, 240u8)
+    let fb_out_ref = make_bg_fb(w, h, 220u8, 230u8, 240u8)
+    fill_box_shadow(mut fb_out_fast, w, h, 35.0, 25.0, 90.0, 56.0, 2.0, 6.0, 12.0, 2.0, 10.0, sh_col, false, full)
+    box_shadow_reference(mut fb_out_ref, w, h, 35.0, 25.0, 90.0, 56.0, 2.0, 6.0, 12.0, 2.0, 10.0, sh_col, false)
+    for i in 0u64..fb_out_fast.len() {
+        assert abs_diff_u8(fb_out_fast[i], fb_out_ref[i]) <= 1u8
+    }
+
+    // Inset parity
+    let fb_in_fast = make_bg_fb(w, h, 220u8, 230u8, 240u8)
+    let fb_in_ref = make_bg_fb(w, h, 220u8, 230u8, 240u8)
+    fill_box_shadow(mut fb_in_fast, w, h, 20.0, 16.0, 120.0, 88.0, 0.0, 4.0, 12.0, 2.0, 10.0, sh_col, true, full)
+    box_shadow_reference(mut fb_in_ref, w, h, 20.0, 16.0, 120.0, 88.0, 0.0, 4.0, 12.0, 2.0, 10.0, sh_col, true)
+    for i in 0u64..fb_in_fast.len() {
+        assert abs_diff_u8(fb_in_fast[i], fb_in_ref[i]) <= 1u8
+    }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn run_all_css_primitives_zero_alloc(
+    mut fb: Vec<u8>,
+    w: u32,
+    h: u32,
+    lin_stops: [GradientStop],
+    rad_stops: [GradientStop],
+) {
+    let full = DamageRect.full(w, h)
+    let radii = CornerRadii { tl: 12.0, tr: 4.0, br: 12.0, bl: 4.0 }
+    fill_linear_gradient_rect(mut fb, w, h, 4.0, 4.0, 120.0, 80.0, 180.0, lin_stops, 0.0, full)
+    fill_linear_gradient_rect(mut fb, w, h, 4.0, 4.0, 120.0, 80.0, 90.0, lin_stops, 0.0, full)
+    fill_linear_gradient_rect(mut fb, w, h, 4.0, 4.0, 120.0, 80.0, 45.0, lin_stops, 10.0, full)
+    fill_radial_gradient_rect(mut fb, w, h, 4.0, 4.0, 120.0, 80.0, 50.0, 50.0, rad_stops, 10.0, full)
+    fill_box_shadow(mut fb, w, h, 20.0, 20.0, 80.0, 50.0, 2.0, 6.0, 10.0, 2.0, 8.0, argb(0u8, 0u8, 0u8, 120u8), false, full)
+    fill_box_shadow(mut fb, w, h, 20.0, 20.0, 80.0, 50.0, 0.0, 3.0, 8.0, 1.0, 8.0, argb(0u8, 0u8, 0u8, 120u8), true, full)
+    fill_rounded_rect_corners(mut fb, w, h, 10.0, 10.0, 100.0, 60.0, radii, argb(40u8, 100u8, 200u8, 220u8), full)
+    stroke_rounded_rect_styled(mut fb, w, h, 10.0, 10.0, 100.0, 60.0, 3.0, radii, .Solid, argb(255u8, 255u8, 255u8, 255u8), full)
+    stroke_rounded_rect_styled(mut fb, w, h, 10.0, 10.0, 100.0, 60.0, 3.0, radii, .Dashed, argb(255u8, 200u8, 0u8, 255u8), full)
+    stroke_rounded_rect_styled(mut fb, w, h, 10.0, 10.0, 100.0, 60.0, 3.0, radii, .Dotted, argb(0u8, 255u8, 120u8, 255u8), full)
+    stroke_rounded_rect_styled(mut fb, w, h, 10.0, 10.0, 100.0, 60.0, 6.0, radii, .Double, argb(255u8, 80u8, 80u8, 255u8), full)
+}
+
+test "css_primitives: all 5 raster primitives execute with 0 heap allocations" {
+    let w: u32 = 140u32
+    let h: u32 = 100u32
+    let fb = make_bg_fb(w, h, 20u8, 20u8, 20u8)
+    let lin_stops: [GradientStop; 2] = [
+        GradientStop { pos: 0.0, color: argb(255u8, 0u8, 0u8, 255u8) },
+        GradientStop { pos: 1.0, color: argb(0u8, 0u8, 255u8, 180u8) },
+    ]
+    let rad_stops: [GradientStop; 2] = [
+        GradientStop { pos: 0.0, color: argb(255u8, 255u8, 255u8, 255u8) },
+        GradientStop { pos: 1.0, color: argb(0u8, 0u8, 0u8, 0u8) },
+    ]
+    run_all_css_primitives_zero_alloc(mut fb, w, h, lin_stops, rad_stops)
+    assert fb.len() == (w.to_u64() * h.to_u64() * 4u64)
+}
+
+test "css_primitives: edge cases (hard stops, premul transparent fade, sharp double border, hard shadow, overlapping radii)" {
+    let w: u32 = 160u32
+    let h: u32 = 100u32
+    let full = DamageRect.full(w, h)
+
+    // 1. Hard color stop at 0.5 (red left half, blue right half with no purple band)
+    let fb_hard = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    let hard_stops: [GradientStop; 2] = [
+        GradientStop { pos: 0.5, color: argb(255u8, 0u8, 0u8, 255u8) },
+        GradientStop { pos: 0.5, color: argb(0u8, 0u8, 255u8, 255u8) },
+    ]
+    fill_linear_gradient_rect(mut fb_hard, w, h, 10.0, 10.0, 100.0, 40.0, 90.0, hard_stops, 0.0, full)
+    let p_lh = px_bgra(fb_hard, w, 58u32, 30u32)
+    let p_rh = px_bgra(fb_hard, w, 62u32, 30u32)
+    assert p_lh[2u64] == 255u8 && p_lh[0u64] == 0u8
+    assert p_rh[0u64] == 255u8 && p_rh[2u64] == 0u8
+
+    // 2. Premultiplied fade from transparent black to opaque white over white background stays white (no dark halo!)
+    let fb_premul = make_bg_fb(w, h, 255u8, 255u8, 255u8)
+    let fade_stops: [GradientStop; 2] = [
+        GradientStop { pos: 0.0, color: argb(0u8, 0u8, 0u8, 0u8) },
+        GradientStop { pos: 1.0, color: argb(255u8, 255u8, 255u8, 255u8) },
+    ]
+    fill_linear_gradient_rect(mut fb_premul, w, h, 10.0, 10.0, 100.0, 40.0, 90.0, fade_stops, 0.0, full)
+    let p_mid = px_bgra(fb_premul, w, 60u32, 30u32)
+    assert p_mid[0u64] >= 253u8 && p_mid[1u64] >= 253u8 && p_mid[2u64] >= 253u8
+
+    // 3. Hard offset outset shadow (blur = 0, offset = (6, 6))
+    let fb_sh = make_bg_fb(w, h, 240u8, 240u8, 240u8)
+    fill_box_shadow(mut fb_sh, w, h, 20.0, 20.0, 60.0, 40.0, 6.0, 6.0, 0.0, 0.0, 0.0, argb(0u8, 0u8, 0u8, 255u8), false, full)
+    // Interior of element (50, 40) untouched
+    assert px_bgra(fb_sh, w, 50u32, 40u32)[0u64] == 240u8
+    // Shadow band directly below element (50, 63) is solid black
+    assert px_bgra(fb_sh, w, 50u32, 63u32)[0u64] == 0u8
+    // Beyond shadow (50, 70) untouched
+    assert px_bgra(fb_sh, w, 50u32, 70u32)[0u64] == 240u8
+
+    // 4. Sharp double border (fast SIMD path): 6px wide -> outer 2px, 2px gap, inner 2px
+    let fb_sd = make_bg_fb(w, h, 10u8, 10u8, 10u8)
+    stroke_rounded_rect_styled(mut fb_sd, w, h, 20.0, 10.0, 100.0, 60.0, 6.0, CornerRadii.zero(), .Double, argb(0u8, 220u8, 0u8, 255u8), full)
+    assert px_bgra(fb_sd, w, 70u32, 10u32)[1u64] == 220u8
+    assert px_bgra(fb_sd, w, 70u32, 13u32)[1u64] == 10u8
+    assert px_bgra(fb_sd, w, 70u32, 15u32)[1u64] == 220u8
+    assert px_bgra(fb_sd, w, 70u32, 40u32)[1u64] == 10u8
+
+    // 5. Overlapping radii (tl=80, tr=80 on 100x40 box) normalize gracefully without artifacts
+    let fb_ov = make_bg_fb(w, h, 0u8, 0u8, 0u8)
+    let huge = CornerRadii { tl: 80.0, tr: 80.0, br: 80.0, bl: 80.0 }
+    fill_rounded_rect_corners(mut fb_ov, w, h, 20.0, 20.0, 100.0, 40.0, huge, argb(255u8, 255u8, 255u8, 255u8), full)
+    assert px_bgra(fb_ov, w, 70u32, 40u32)[0u64] == 255u8
+    assert px_bgra(fb_ov, w, 20u32, 20u32)[0u64] == 0u8
+}

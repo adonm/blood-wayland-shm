@@ -10,6 +10,7 @@ Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Bac
 - **Full Wayland desktop windowing** — `wl_shm` triple-buffered ARGB8888 surface presentation, `xdg_shell` (`xdg_wm_base` / `xdg_surface` / `xdg_toplevel`), `zxdg_toplevel_decoration_v1` SSD/CSD negotiation, interactive CSD move, 8-edge resize, maximize/unmaximize with size restoration, minimize, fullscreen, output metrics, key repeat, and clipboard.
 - **Cross-platform headless & CI parity** — `c/wayland_stub.c` provides a pure ISO C23 stub on macOS and Windows so `WaylandWindow.open_headless`, offscreen PNG screenshots, and compositor tests compile and pass identically without Wayland.
 - **Dirty-rect SIMD BGRA8 2D compositor** — pure-Blood (`0` `unsafe`) rasterizer for Blood `ui` GPU instances (`QuadInst`, `TriInst`, `StrokeInst`, `ImageInst`, `TextRun`, `ClipRect`) with `FrameDamageTracker` + `wl_surface_damage_buffer` partial damage (`wlshm_present_damaged`), `u8x32` solid fill & `u32x8` SWAR alpha-blend spans, flat-interior + 1D straight-border fast path for rounded rects (2D SDF on corners only), fullscreen opaque background elision, layered base/overlay 256-band ordering, and zero-alloc byte-slice `ShapedRunCache` + `GlyphCache` integration via [`adonm/blood-font-raster`](https://github.com/adonm/blood-font-raster) `v0.2.0`.
+- **Zero-alloc rich CSS BGRA8 paint primitives (`v0.3.0`)** — multi-stop CSS linear gradients (`fill_linear_gradient_rect`, axis-aligned `0°`/`90°`/`180°`/`270°` SIMD/tile fast paths + 16.16 fixed-point angled stepping, ~78 µs fullscreen 1220×820), multi-stop CSS radial gradients (`fill_radial_gradient_rect`, 256-entry precomputed `d²` LUT with exterior span skip), analytical SDF + fast-erf CSS `box-shadow` (`fill_box_shadow`, outset with O(1) occluded-interior skip & inset with O(1) inner-core + miter 1D SIMD skip, zero blur-buffer allocations), per-corner rounded rectangles (`fill_rounded_rect_corners`), and anti-aliased styled borders (`stroke_rounded_rect_styled`: `Solid`, `Dashed`, `Dotted`, `Double`).
 - **0.71 ms direct-to-IDAT SIMD PNG encoder** — `encode_bgra_png` swizzles BGRA8 rows directly into 65 KB IDAT deflate blocks via 4× unrolled `std.simd.u8x16.swizzle` and computes `std.compress.deflate.adler32_from` + `std.hash.crc32_from` while each block is hot in L2 cache.
 - **Zero-alloc `ui.engine.TextSystem`** — `FontText` calibrates per-glyph advances and vertical metrics from `font_raster.FaceSet` to satisfy `pkg/ui`'s `@budget(max_heap_allocs: 0)` layout contract.
 
@@ -19,7 +20,7 @@ Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
 blood pkg add --allow-ffi --allow-callback blood_ui_live_relayout_cb ui
-blood pkg add --name wayland_shm --caps Fs,Clock,Env --allow-ffi github:adonm/blood-wayland-shm@v0.2.0
+blood pkg add --name wayland_shm --caps Fs,Clock,Env --allow-ffi github:adonm/blood-wayland-shm@v0.3.0
 ```
 
 Or declare both directly in `package.blood`:
@@ -31,7 +32,7 @@ Package {
     deps: [
         Dep {
             name: "wayland_shm"
-            source: .Git { url: "https://github.com/adonm/blood-wayland-shm.git", tag: "v0.2.0" }
+            source: .Git { url: "https://github.com/adonm/blood-wayland-shm.git", tag: "v0.3.0" }
             caps: [.Fs, .Clock, .Env]
             allow_ffi: true
         }
@@ -91,6 +92,7 @@ pub fn main() -> u8 {
 | `FontText` | Zero-allocation `ui.engine.TextSystem` calibrated from `font_raster.FaceSet` (`FontText.from_font_set`) |
 | `load_system_font_set` | Loads available system sans/bold/mono TrueType fonts into a deduplicated `font_raster.FaceSet` |
 | `render_frame`, `render_frame_damaged`, `DamageRect`, `FrameDamageTracker`, `UploadedImage`, `lin_premul_to_srgb_u8` | Pure-Blood dirty-rect SIMD BGRA8 2D compositor for Blood `ui` instance buffers |
+| `argb`, `GradientStop`, `CornerRadii`, `BorderStyle`, `fill_linear_gradient_rect`, `fill_radial_gradient_rect`, `fill_box_shadow`, `fill_rounded_rect_corners`, `stroke_rounded_rect_styled`, `bgra_to_rgba` | Zero-alloc BGRA8 CSS linear/radial gradients, outset/inset analytical SDF box-shadows, per-corner rounded rects, styled borders (`Solid`/`Dashed`/`Dotted`/`Double`), and SIMD BGRA8→RGBA8 swizzle |
 | `encode_bgra_png` | Direct-to-IDAT L2-hot SIMD BGRA8 -> uncompressed RGBA8 PNG encoder |
 
 ## Development
