@@ -16,6 +16,7 @@ pub extern service WaylandShm {
     fn open(w: u64, h: u64, title: [u8], flags: u64) -> u64 = "wlshm_open"
     fn close(handle: u64) -> u64 = "wlshm_close"
     fn present(handle: u64, bgra: [u8], w: u32, h: u32) -> u64 = "wlshm_present"
+    fn present_damaged(handle: u64, bgra: [u8], w: u32, h: u32, dx: i32, dy: i32, dw: i32, dh: i32) -> u64 = "wlshm_present_damaged"
     fn poll(handle: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 = "wlshm_poll"
     fn post_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32) -> u64 = "wlshm_post_event"
     fn set_title(handle: u64, title: [u8]) -> u64 = "wlshm_set_title"
@@ -372,6 +373,7 @@ priv struct WindowSlot {
     ui_scale: f32
     visible: bool
     fb: Vec<u8>
+    damage: FrameDamageTracker
     images: Map<u64, UploadedImage>
     next_image_id: u64
     inbox: Vec<ui.engine.HostEvent>
@@ -491,6 +493,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
                     ui_scale: 1.0
                     visible: (kind & ui.WINDOW_START_HIDDEN) == 0u64
                     fb: []
+                    damage: FrameDamageTracker.new()
                     images: Map.new()
                     next_image_id: 1u64
                     inbox: []
@@ -751,40 +754,46 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
         }
 
         let offscreen = (flags & ui.PRESENT_OFFSCREEN) != 0u64
-        let (fb_out, out_w, out_h) = std.sync.Shared.with_mutex<HostState, (Vec<u8>, u32, u32)>(
+        let (fb_out, out_w, out_h, dmg_out) = std.sync.Shared.with_mutex<HostState, (Vec<u8>, u32, u32, DamageRect)>(
             store,
             { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return ([], 0u32, 0u32) }
+                let .Some(idx) = find_slot_index(st.windows, host) else { return ([], 0u32, 0u32, DamageRect.empty()) }
                 let w = st.windows[idx].width
                 let h = st.windows[idx].height
                 let sc = st.windows[idx].ui_scale
-                let fb = std.mem.replace(mut st.windows[idx].fb, [])
-                render_frame(
-                    mut fb,
-                    w,
-                    h,
-                    sc,
-                    quads,
-                    tris,
-                    runs,
-                    text_bytes,
-                    strokes,
-                    images,
-                    clips,
-                    st.windows[idx].images,
-                    st.fonts,
-                    mut st.glyph_cache,
+                let dmg = st.windows[idx].damage.diff_and_update(
+                    w, h, sc, quads, tris, runs, text_bytes, strokes, images, clips,
                 )
-                if !headless && !offscreen && wl_handle != 0u64 {
-                    (move fb, w, h)
+                let fb = std.mem.replace(mut st.windows[idx].fb, [])
+                if !dmg.is_empty() || fb.len() != w.to_u64() * h.to_u64() * 4u64 {
+                    render_frame_damaged(
+                        mut fb,
+                        w,
+                        h,
+                        sc,
+                        dmg,
+                        quads,
+                        tris,
+                        runs,
+                        text_bytes,
+                        strokes,
+                        images,
+                        clips,
+                        st.windows[idx].images,
+                        st.fonts,
+                        mut st.glyph_cache,
+                    )
+                }
+                if !headless && !offscreen && wl_handle != 0u64 && !dmg.is_empty() {
+                    (move fb, w, h, dmg)
                 } else {
                     st.windows[idx].fb = move fb
-                    ([], w, h)
+                    ([], w, h, dmg)
                 }
             } },
         )
-        if !fb_out.is_empty() && wl_handle != 0u64 {
-            let _ = WaylandShm.present(wl_handle, fb_out.view_of(), out_w, out_h)
+        if !fb_out.is_empty() && wl_handle != 0u64 && !dmg_out.is_empty() {
+            let _ = WaylandShm.present_damaged(wl_handle, fb_out.view_of(), out_w, out_h, dmg_out.x, dmg_out.y, dmg_out.w, dmg_out.h)
             std.sync.Shared.with_mutex<HostState, ()>(
                 store,
                 { mut st => {
@@ -958,6 +967,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
                     height: h.to_u32()
                     rgba: move pixels
                 })
+                st.windows[idx].damage.invalidate()
                 use_id
             } },
         )
@@ -969,7 +979,12 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
             store,
             { mut st => {
                 let .Some(idx) = find_slot_index(st.windows, host) else { return 0u64 }
-                if st.windows[idx].images.remove(id).is_some() { 1u64 } else { 0u64 }
+                if st.windows[idx].images.remove(id).is_some() {
+                    st.windows[idx].damage.invalidate()
+                    1u64
+                } else {
+                    0u64
+                }
             } },
         )
     }
@@ -1092,6 +1107,7 @@ pub struct WaylandWindow {
     pub height: u32
     pub ui_scale: f32
     pub fb: Vec<u8>
+    pub damage: FrameDamageTracker
     pub fonts: font_raster.FaceSet
     pub text: FontText
     pub glyph_cache: font_raster.GlyphCache
@@ -1146,6 +1162,7 @@ pub fn WaylandWindow.open(
             height: rh
             ui_scale: 1.0
             fb: []
+            damage: FrameDamageTracker.new()
             fonts: move fonts
             text
             glyph_cache: font_raster.GlyphCache.new()
@@ -1167,6 +1184,7 @@ pub fn WaylandWindow.open(
         height: if sh > 0u32 { sh } else { rh }
         ui_scale: 1.0
         fb: []
+        damage: FrameDamageTracker.new()
         fonts: move fonts
         text
         glyph_cache: font_raster.GlyphCache.new()
@@ -1196,6 +1214,7 @@ pub fn WaylandWindow.open_headless(
         height: rh
         ui_scale: 1.0
         fb: []
+        damage: FrameDamageTracker.new()
         fonts: move fonts
         text
         glyph_cache: font_raster.GlyphCache.new()
@@ -1251,12 +1270,14 @@ pub fn WaylandWindow.upload_image(mut win: WaylandWindow, rgba: [u8], w: u64, h:
         height: h.to_u32()
         rgba: copy_slice_to_vec(rgba[0u64..need])
     })
+    win.damage.invalidate()
     ui.ImageId { raw: id.to_u32() }
 }
 
 pub fn WaylandWindow.release_image(mut win: WaylandWindow, id: ui.ImageId) {
     if !id.is_none() {
         let _ = win.images.remove(id.raw.to_u64())
+        win.damage.invalidate()
     }
 }
 
@@ -1436,8 +1457,7 @@ pub fn WaylandWindow.present<Msg>(
         scene.slab.v.decl.bytes.view_of()
     }
     let fb = std.mem.replace(mut win.fb, [])
-    render_frame(
-        mut fb,
+    let dmg = win.damage.diff_and_update(
         win.width,
         win.height,
         win.ui_scale,
@@ -1448,12 +1468,28 @@ pub fn WaylandWindow.present<Msg>(
         win.core.fb.strokes.view_of(),
         win.core.fb.images.view_of(),
         win.core.fb.clips.view_of(),
-        win.images,
-        win.fonts,
-        mut win.glyph_cache,
     )
-    if !win.headless && win.wl_handle != 0u64 {
-        let _ = WaylandShm.present(win.wl_handle, fb.view_of(), win.width, win.height)
+    if !dmg.is_empty() || fb.len() != win.width.to_u64() * win.height.to_u64() * 4u64 {
+        render_frame_damaged(
+            mut fb,
+            win.width,
+            win.height,
+            win.ui_scale,
+            dmg,
+            win.core.fb.quads.view_of(),
+            win.core.fb.tris.view_of(),
+            win.core.fb.runs.view_of(),
+            frame_text,
+            win.core.fb.strokes.view_of(),
+            win.core.fb.images.view_of(),
+            win.core.fb.clips.view_of(),
+            win.images,
+            win.fonts,
+            mut win.glyph_cache,
+        )
+        if !win.headless && win.wl_handle != 0u64 && !dmg.is_empty() {
+            let _ = WaylandShm.present_damaged(win.wl_handle, fb.view_of(), win.width, win.height, dmg.x, dmg.y, dmg.w, dmg.h)
+        }
     }
     win.fb = move fb
     win.core.clear_submit(0u64)

@@ -1,6 +1,6 @@
 # blood-wayland-shm (`wayland_shm`)
 
-Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Backend` implementation, 581 FPS SIMD BGRA8 software compositor, and 0.84 ms SIMD PNG encoder for [Blood](https://github.com/anomalyco/blood) `ui` on immutable Linux desktops (Bluefin, Silverblue, Bazzite, SteamOS) — zero `-dev` C headers required.
+Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Backend` implementation, dirty-rect SIMD BGRA8 software compositor (1,100+ FPS full frame / 15,000+ FPS hover dirty-rect), and 0.71 ms direct-to-IDAT SIMD PNG encoder for [Blood](https://github.com/anomalyco/blood) `ui` on immutable Linux desktops (Bluefin, Silverblue, Bazzite, SteamOS) — zero `-dev` C headers required.
 
 > **Upstream bridge:** `wayland_shm` bridges native Linux desktop presentation and software compositing until [`anomalyco/blood#2277`](https://github.com/anomalyco/blood/issues/2277) and [`anomalyco/blood#1901`](https://github.com/anomalyco/blood/issues/1901) land in `pkg/ui`.
 
@@ -9,17 +9,17 @@ Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Bac
 - **Zero `-dev` headers & zero link-time Wayland/XKB deps** — `c/wayland_shm.c` dynamically loads `libwayland-client.so.0` and `libxkbcommon.so.0` at runtime via `dlopen`/`dlsym` using stable Wayland C ABI descriptors and POSIX headers only (clean ISO C23 `-Wall -Wextra -Werror -Wpedantic`).
 - **Full Wayland desktop windowing** — `wl_shm` triple-buffered ARGB8888 surface presentation, `xdg_shell` (`xdg_wm_base` / `xdg_surface` / `xdg_toplevel`), `zxdg_toplevel_decoration_v1` SSD/CSD negotiation, interactive CSD move, 8-edge resize, maximize/unmaximize with size restoration, minimize, fullscreen, output metrics, key repeat, and clipboard.
 - **Cross-platform headless & CI parity** — `c/wayland_stub.c` provides a pure ISO C23 stub on macOS and Windows so `WaylandWindow.open_headless`, offscreen PNG screenshots, and compositor tests compile and pass identically without Wayland.
-- **581 FPS SIMD BGRA8 2D compositor** — pure-Blood (`0` `unsafe`) rasterizer for Blood `ui` GPU instances (`QuadInst`, `TriInst`, `StrokeInst`, `ImageInst`, `TextRun`, `ClipRect`) with `u8x32` SIMD span fills, flat-interior skipping for rounded/bordered/shadowed quads, fullscreen opaque background elision, layered base/overlay 256-band ordering, and `ShapedRunCache` + `GlyphCache` pre-warming via [`adonm/blood-font-raster`](https://github.com/adonm/blood-font-raster).
-- **0.84 ms SIMD PNG encoder** — `encode_bgra_png` swizzles BGRA8 rows to RGBA8 via `std.simd.u8x16.swizzle` and emits standard uncompressed PNG buffers using `std.compress.deflate.adler32_from` and `std.hash.crc32`.
+- **Dirty-rect SIMD BGRA8 2D compositor** — pure-Blood (`0` `unsafe`) rasterizer for Blood `ui` GPU instances (`QuadInst`, `TriInst`, `StrokeInst`, `ImageInst`, `TextRun`, `ClipRect`) with `FrameDamageTracker` + `wl_surface_damage_buffer` partial damage (`wlshm_present_damaged`), `u8x32` solid fill & `u32x8` SWAR alpha-blend spans, flat-interior + 1D straight-border fast path for rounded rects (2D SDF on corners only), fullscreen opaque background elision, layered base/overlay 256-band ordering, and zero-alloc byte-slice `ShapedRunCache` + `GlyphCache` integration via [`adonm/blood-font-raster`](https://github.com/adonm/blood-font-raster) `v0.2.0`.
+- **0.71 ms direct-to-IDAT SIMD PNG encoder** — `encode_bgra_png` swizzles BGRA8 rows directly into 65 KB IDAT deflate blocks via 4× unrolled `std.simd.u8x16.swizzle` and computes `std.compress.deflate.adler32_from` + `std.hash.crc32_from` while each block is hot in L2 cache.
 - **Zero-alloc `ui.engine.TextSystem`** — `FontText` calibrates per-glyph advances and vertical metrics from `font_raster.FaceSet` to satisfy `pkg/ui`'s `@budget(max_heap_allocs: 0)` layout contract.
 
 ## Installation
 
-Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.19`):
+Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.21`):
 
 ```sh
 blood pkg add --allow-ffi --allow-callback blood_ui_live_relayout_cb ui
-blood pkg add --name wayland_shm --caps Fs,Clock,Env --allow-ffi github:adonm/blood-wayland-shm@v0.1.0
+blood pkg add --name wayland_shm --caps Fs,Clock,Env --allow-ffi github:adonm/blood-wayland-shm@v0.2.0
 ```
 
 Or declare both directly in `package.blood`:
@@ -31,7 +31,7 @@ Package {
     deps: [
         Dep {
             name: "wayland_shm"
-            source: .Git { url: "https://github.com/adonm/blood-wayland-shm.git", tag: "v0.1.0" }
+            source: .Git { url: "https://github.com/adonm/blood-wayland-shm.git", tag: "v0.2.0" }
             caps: [.Fs, .Clock, .Env]
             allow_ffi: true
         }
@@ -85,13 +85,13 @@ pub fn main() -> u8 {
 
 | Symbol | Description |
 |---|---|
-| `WaylandShm` | Low-level `extern service` over `wlshm_*` (`open`, `close`, `present`, `poll`, `post_event`, `set_title`, `set_min_size`, `toggle_fullscreen`, `toggle_maximize`, `minimize`, `start_move`, `is_maximized`, `has_ssd`, `set_visible`, `get_size`, `get_output_metrics`, `now_ns`, `wait_ms`, `clipboard_write`, `clipboard_read`) |
+| `WaylandShm` | Low-level `extern service` over `wlshm_*` (`open`, `close`, `present`, `present_damaged`, `poll`, `post_event`, `set_title`, `set_min_size`, `toggle_fullscreen`, `toggle_maximize`, `minimize`, `start_move`, `is_maximized`, `has_ssd`, `set_visible`, `get_size`, `get_output_metrics`, `now_ns`, `wait_ms`, `clipboard_write`, `clipboard_read`) |
 | `WindowHost` / `WaylandHost` | Pure-Blood service & stateful layer mirroring `ui.WindowHost` (`needs { WaylandShm, std.sys.Fs, std.sys.Clock }`) |
 | `WaylandWindow` | Direct `ui.engine.Backend` window (`open`, `open_headless`, `step_with`, `present`, `poll_inputs_with`, `screenshot`, `read_pixels`, `upload_image`, `release_image`, `toggle_maximize`, `minimize`, `start_move`, `toggle_fullscreen`, `has_ssd`, `is_maximized`, `clipboard_read`, `clipboard_write`, `close`) |
 | `FontText` | Zero-allocation `ui.engine.TextSystem` calibrated from `font_raster.FaceSet` (`FontText.from_font_set`) |
 | `load_system_font_set` | Loads available system sans/bold/mono TrueType fonts into a deduplicated `font_raster.FaceSet` |
-| `render_frame`, `UploadedImage`, `lin_premul_to_srgb_u8` | Pure-Blood SIMD BGRA8 2D compositor for Blood `ui` instance buffers |
-| `encode_bgra_png` | SIMD BGRA8 -> uncompressed RGBA8 PNG encoder |
+| `render_frame`, `render_frame_damaged`, `DamageRect`, `FrameDamageTracker`, `UploadedImage`, `lin_premul_to_srgb_u8` | Pure-Blood dirty-rect SIMD BGRA8 2D compositor for Blood `ui` instance buffers |
+| `encode_bgra_png` | Direct-to-IDAT L2-hot SIMD BGRA8 -> uncompressed RGBA8 PNG encoder |
 
 ## Development
 

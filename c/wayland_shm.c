@@ -630,6 +630,7 @@ typedef struct WlWindow {
     struct xkb_state   *xkb_st;
 
     WlShmSlot slots[WLSHM_SHM_SLOTS];
+    WlShmSlot *last_slot;
 
     uint32_t w_pt;
     uint32_t h_pt;
@@ -1847,6 +1848,7 @@ static bool shm_slot_ensure(WlWindow *w, WlShmSlot *slot, uint32_t width, uint32
 
 static void destroy_window(WlWindow *w) {
     if (!w) return;
+    w->last_slot = NULL;
     for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) shm_slot_free(&w->slots[i]);
     if (w->deco) { zxdg_deco_destroy(w->deco); w->deco = NULL; }
     if (w->xdg_top) { xdg_top_destroy(w->xdg_top); w->xdg_top = NULL; }
@@ -2103,12 +2105,24 @@ uint64_t wlshm_close(uint64_t handle) {
     return 0uLL;
 }
 
-uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, uint32_t width, uint32_t height) {
+static uint64_t wlshm_present_impl(
+    uint64_t handle,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t dmg_x,
+    int32_t dmg_y,
+    int32_t dmg_w,
+    int32_t dmg_h,
+    bool partial
+) {
     WlWindow *w = lookup_window(handle);
     if (!w || !w->dpy || !w->surf || !w->shm || w->dead || !bgra || width == 0u || height == 0u) {
         return 0uLL;
     }
-    size_t want = (size_t)width * (size_t)height * 4u;
+    size_t stride = (size_t)width * 4u;
+    size_t want = stride * (size_t)height;
     if (bgra_len < want || want == 0u) return 0uLL;
     if (!w->visible) return 1uLL;
 
@@ -2117,11 +2131,43 @@ uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, ui
         return 0uLL;
     }
 
+    int32_t iw = (int32_t)width;
+    int32_t ih = (int32_t)height;
+    int32_t dx = 0;
+    int32_t dy = 0;
+    int32_t dw = iw;
+    int32_t dh = ih;
+    if (partial) {
+        if (dmg_w <= 0 || dmg_h <= 0) {
+            return 1uLL;
+        }
+        int32_t x0 = dmg_x < 0 ? 0 : (dmg_x > iw ? iw : dmg_x);
+        int32_t y0 = dmg_y < 0 ? 0 : (dmg_y > ih ? ih : dmg_y);
+        int64_t rx1 = (int64_t)dmg_x + (int64_t)dmg_w;
+        int64_t ry1 = (int64_t)dmg_y + (int64_t)dmg_h;
+        int32_t x1 = rx1 < (int64_t)x0 ? x0 : (rx1 > (int64_t)iw ? iw : (int32_t)rx1);
+        int32_t y1 = ry1 < (int64_t)y0 ? y0 : (ry1 > (int64_t)ih ? ih : (int32_t)ry1);
+        dx = x0;
+        dy = y0;
+        dw = x1 - x0;
+        dh = y1 - y0;
+        if (dw <= 0 || dh <= 0) {
+            return 1uLL;
+        }
+    }
+
     WlShmSlot *chosen = NULL;
-    for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) {
-        if (!w->slots[i].busy) {
-            chosen = &w->slots[i];
-            break;
+    // Prefer reusing the last committed slot if released so partial-rect memcpy skips unchanged rows.
+    if (partial && w->last_slot && !w->last_slot->busy &&
+        w->last_slot->w == width && w->last_slot->h == height) {
+        chosen = w->last_slot;
+    }
+    if (!chosen) {
+        for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) {
+            if (!w->slots[i].busy) {
+                chosen = &w->slots[i];
+                break;
+            }
         }
     }
     if (!chosen) {
@@ -2129,24 +2175,43 @@ uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, ui
         if (wl_wait_events(w, 0)) {
             (void)g_wl.display_dispatch_pending(w->dpy);
         }
-        for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) {
-            if (!w->slots[i].busy) {
-                chosen = &w->slots[i];
-                break;
+        if (partial && w->last_slot && !w->last_slot->busy &&
+            w->last_slot->w == width && w->last_slot->h == height) {
+            chosen = w->last_slot;
+        }
+        if (!chosen) {
+            for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) {
+                if (!w->slots[i].busy) {
+                    chosen = &w->slots[i];
+                    break;
+                }
             }
         }
         if (!chosen) chosen = &w->slots[0];
     }
 
+    bool same_backing = (chosen == w->last_slot && chosen->buf != NULL &&
+                         chosen->data != NULL && chosen->w == width && chosen->h == height);
     if (!shm_slot_ensure(w, chosen, width, height)) return 0uLL;
-    memcpy(chosen->data, bgra, want);
+
+    if (partial && same_backing && (dx > 0 || dy > 0 || dw < iw || dh < ih)) {
+        size_t row_bytes = (size_t)dw * 4u;
+        size_t x_off = (size_t)dx * 4u;
+        for (int32_t y = dy; y < dy + dh; y++) {
+            size_t off = (size_t)y * stride + x_off;
+            memcpy(chosen->data + off, bgra + off, row_bytes);
+        }
+    } else {
+        memcpy(chosen->data, bgra, want);
+    }
     chosen->busy = true;
+    w->last_slot = chosen;
 
     wl_surf_attach(w->surf, chosen->buf, 0, 0);
     if (w->comp_ver >= 4u) {
-        wl_surf_damage_buffer(w->surf, 0, 0, (int32_t)width, (int32_t)height);
+        wl_surf_damage_buffer(w->surf, dx, dy, dw, dh);
     } else {
-        wl_surf_damage(w->surf, 0, 0, (int32_t)width, (int32_t)height);
+        wl_surf_damage(w->surf, dx, dy, dw, dh);
     }
     wl_surf_commit(w->surf);
     if (g_wl.display_flush(w->dpy) < 0 && errno != EAGAIN) {
@@ -2154,6 +2219,24 @@ uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, ui
         return 0uLL;
     }
     return 1uLL;
+}
+
+uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, uint32_t width, uint32_t height) {
+    return wlshm_present_impl(handle, bgra, bgra_len, width, height, 0, 0, (int32_t)width, (int32_t)height, false);
+}
+
+uint64_t wlshm_present_damaged(
+    uint64_t handle,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t dx,
+    int32_t dy,
+    int32_t dw,
+    int32_t dh
+) {
+    return wlshm_present_impl(handle, bgra, bgra_len, width, height, dx, dy, dw, dh, true);
 }
 
 uint64_t wlshm_poll(uint64_t handle, uint64_t wait_ms, WlShmHostEvent *ev_buf, size_t ev_cap) {

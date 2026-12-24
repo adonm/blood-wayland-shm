@@ -11,6 +11,361 @@ pub struct UploadedImage {
     pub rgba: Vec<u8>
 }
 
+/// Axis-aligned pixel-space dirty / damage rectangle (`[x, x+w) x [y, y+h)`).
+@derive(Copy, Eq, Show)
+pub struct DamageRect {
+    pub x: i32 = 0
+    pub y: i32 = 0
+    pub w: i32 = 0
+    pub h: i32 = 0
+}
+
+pub fn DamageRect.empty() -> DamageRect {
+    DamageRect { x: 0, y: 0, w: 0, h: 0 }
+}
+
+pub fn DamageRect.full(w: u32, h: u32) -> DamageRect {
+    DamageRect { x: 0, y: 0, w: w.to_i32(), h: h.to_i32() }
+}
+
+pub fn DamageRect.is_empty(r: DamageRect) -> bool {
+    r.w <= 0 || r.h <= 0
+}
+
+pub fn DamageRect.union(a: DamageRect, b: DamageRect) -> DamageRect {
+    if a.is_empty() { return b }
+    if b.is_empty() { return a }
+    let x0 = if a.x < b.x { a.x } else { b.x }
+    let y0 = if a.y < b.y { a.y } else { b.y }
+    let ax1 = a.x + a.w
+    let ay1 = a.y + a.h
+    let bx1 = b.x + b.w
+    let by1 = b.y + b.h
+    let x1 = if ax1 > bx1 { ax1 } else { bx1 }
+    let y1 = if ay1 > by1 { ay1 } else { by1 }
+    DamageRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+pub fn DamageRect.clamp(r: DamageRect, fb_w: i32, fb_h: i32) -> DamageRect {
+    if r.is_empty() || fb_w <= 0 || fb_h <= 0 {
+        return DamageRect.empty()
+    }
+    let x0 = if r.x < 0 { 0 } else if r.x > fb_w { fb_w } else { r.x }
+    let y0 = if r.y < 0 { 0 } else if r.y > fb_h { fb_h } else { r.y }
+    let rx1 = r.x.to_i64() + r.w.to_i64()
+    let ry1 = r.y.to_i64() + r.h.to_i64()
+    let x1 = if rx1 < x0.to_i64() { x0 } else if rx1 > fb_w.to_i64() { fb_w } else { rx1.to_i32() }
+    let y1 = if ry1 < y0.to_i64() { y0 } else if ry1 > fb_h.to_i64() { fb_h } else { ry1.to_i32() }
+    if x1 <= x0 || y1 <= y0 {
+        return DamageRect.empty()
+    }
+    DamageRect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+}
+
+@derive(Copy, Eq)
+priv struct InstDigest {
+    hash: u64
+    px0: i32
+    py0: i32
+    px1: i32
+    py1: i32
+}
+
+/// Frame-to-frame scene differ that computes minimal dirty-rect damage bounds with zero hot-frame allocations.
+pub struct FrameDamageTracker {
+    priv valid: bool = false
+    priv width: u32 = 0u32
+    priv height: u32 = 0u32
+    priv scale_bits: u32 = 0u32
+    priv prev: Vec<InstDigest> = []
+    priv cur: Vec<InstDigest> = []
+}
+
+pub fn FrameDamageTracker.new() -> FrameDamageTracker {
+    FrameDamageTracker {}
+}
+
+pub fn FrameDamageTracker.invalidate(mut t: FrameDamageTracker) {
+    t.valid = false
+    t.prev.clear()
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn mix_u64(h: u64, v: u64) -> u64 {
+    let x = (h ^ v) * 0x9E3779B97F4A7C15u64
+    x ^ (x >> 32u64)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_f32x4(h: u64, v: simd<f32, 4>) -> u64 {
+    let a = std.simd.f32x4.to_array(v)
+    let p0 = std.f32.to_bits(a[0u64]).to_u64() | (std.f32.to_bits(a[1u64]).to_u64() << 32u64)
+    let p1 = std.f32.to_bits(a[2u64]).to_u64() | (std.f32.to_bits(a[3u64]).to_u64() << 32u64)
+    mix_u64(mix_u64(h, p0), p1)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_f16x4(h: u64, v: simd<f16, 4>) -> u64 {
+    let a = unpack_f16x4(v)
+    let p0 = std.f32.to_bits(a[0u64]).to_u64() | (std.f32.to_bits(a[1u64]).to_u64() << 32u64)
+    let p1 = std.f32.to_bits(a[2u64]).to_u64() | (std.f32.to_bits(a[3u64]).to_u64() << 32u64)
+    mix_u64(mix_u64(h, p0), p1)
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_resolved_clip(h: u64, rc: ResolvedClip) -> u64 {
+    let h1 = mix_u64(h, (rc.px0.to_u32().to_u64() << 32u64) | rc.py0.to_u32().to_u64())
+    let h2 = mix_u64(h1, (rc.px1.to_u32().to_u64() << 32u64) | rc.py1.to_u32().to_u64())
+    if rc.has_radii {
+        let r0 = std.f32.to_bits(rc.r_tl).to_u64() | (std.f32.to_bits(rc.r_tr).to_u64() << 32u64)
+        let r1 = std.f32.to_bits(rc.r_br).to_u64() | (std.f32.to_bits(rc.r_bl).to_u64() << 32u64)
+        return mix_u64(mix_u64(h2, r0), r1)
+    }
+    h2
+}
+
+@overflow(wrap)
+@inline(always)
+priv fn hash_bytes_slice(h: u64, bs: [u8]) -> u64 {
+    let acc = mix_u64(h, bs.len)
+    let i: u64 = 0u64
+    let n = bs.len
+    while i + 8u64 <= n {
+        let w = bs[i].to_u64()
+            | (bs[i + 1u64].to_u64() << 8u64)
+            | (bs[i + 2u64].to_u64() << 16u64)
+            | (bs[i + 3u64].to_u64() << 24u64)
+            | (bs[i + 4u64].to_u64() << 32u64)
+            | (bs[i + 5u64].to_u64() << 40u64)
+            | (bs[i + 6u64].to_u64() << 48u64)
+            | (bs[i + 7u64].to_u64() << 56u64)
+        acc = mix_u64(acc, w)
+        i += 8u64
+    }
+    while i < n {
+        acc = mix_u64(acc, bs[i].to_u64())
+        i += 1u64
+    }
+    acc
+}
+
+@inline(always)
+priv fn union_digest_box(dmg: DamageRect, d: InstDigest) -> DamageRect {
+    if d.px1 <= d.px0 || d.py1 <= d.py0 { return dmg }
+    // Expand by 1px safety margin for AA fringes
+    DamageRect.union(dmg, DamageRect {
+        x: d.px0 - 1
+        y: d.py0 - 1
+        w: (d.px1 - d.px0) + 2
+        h: (d.py1 - d.py0) + 2
+    })
+}
+
+/// Diff the current scene against the previously presented frame, update tracker state, and return
+/// the minimal clamped `DamageRect` covering all changed, added, or removed primitives.
+@overflow(wrap)
+pub fn FrameDamageTracker.diff_and_update(
+    mut t: FrameDamageTracker,
+    width: u32,
+    height: u32,
+    scale: f32,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    runs: [ui.engine.TextRun],
+    text_bytes: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+) -> DamageRect {
+    if width == 0u32 || height == 0u32 {
+        t.valid = false
+        t.prev.clear()
+        return DamageRect.empty()
+    }
+    let eff_scale = if std.f32.is_finite(scale) && scale > 0.1 { scale } else { 1.0 }
+    let scale_bits = std.f32.to_bits(eff_scale)
+    let fb_w = width.to_i32()
+    let fb_h = height.to_i32()
+
+    let total_items = quads.len + tris.len + runs.len + strokes.len + images.len
+    t.cur.clear()
+    if t.cur.len() < total_items {
+        t.cur.reserve(total_items)
+    }
+
+    // 1. Quads
+    for q in quads {
+        let rect = std.simd.f32x4.to_array(q.rect)
+        let rc = resolve_flagged_clip(q.flags, q.clip, clips, fb_w, fb_h, eff_scale)
+        let sh4 = unpack_f16x4(q.shadow)
+        let has_shadow = q.kind == ui.engine.QUAD_RECT && sh4[0u64] > 0.01 && sh4[3u64] > 0.001
+        let pad: f32 = if has_shadow {
+            sh4[0u64] * 2.4 + std.f32.abs(sh4[1u64]) + 2.0
+        } else {
+            1.5
+        }
+        let px0 = if rc.valid { floor_px((rect[0u64] - pad) * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py0 = if rc.valid { floor_px((rect[1u64] - pad) * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let px1 = if rc.valid { ceil_px((rect[0u64] + rect[2u64] + pad) * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py1 = if rc.valid { ceil_px((rect[1u64] + rect[3u64] + pad) * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let h = mix_u64(0x517CC1B727220A95u64, (q.kind.to_u64() << 32u64) | q.flags.to_u64())
+        h = hash_f32x4(h, q.rect)
+        h = hash_f16x4(h, q.fill)
+        h = hash_f16x4(h, q.second_ink)
+        h = hash_f16x4(h, q.radii)
+        h = hash_f16x4(h, q.border)
+        h = hash_f16x4(h, q.shadow)
+        h = hash_resolved_clip(h, rc)
+        t.cur.push(InstDigest { hash: h, px0, py0, px1, py1 })
+    }
+
+    // 2. Tris
+    for tri in tris {
+        let meta = std.simd.u32x4.to_array(tri.meta)
+        let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, eff_scale)
+        let a = std.simd.f32x2.to_array(tri.a)
+        let b = std.simd.f32x2.to_array(tri.b)
+        let c = std.simd.f32x2.to_array(tri.c)
+        let min_x = min_f32(a[0u64], min_f32(b[0u64], c[0u64]))
+        let min_y = min_f32(a[1u64], min_f32(b[1u64], c[1u64]))
+        let max_x = max_f32(a[0u64], max_f32(b[0u64], c[0u64]))
+        let max_y = max_f32(a[1u64], max_f32(b[1u64], c[1u64]))
+        let px0 = if rc.valid { floor_px(min_x * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py0 = if rc.valid { floor_px(min_y * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let px1 = if rc.valid { ceil_px(max_x * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py1 = if rc.valid { ceil_px(max_y * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let h = mix_u64(0x2545F4914F6CDD1Du64, (meta[0u64].to_u64() << 32u64) | meta[1u64].to_u64())
+        h = mix_u64(h, std.f32.to_bits(a[0u64]).to_u64() | (std.f32.to_bits(a[1u64]).to_u64() << 32u64))
+        h = mix_u64(h, std.f32.to_bits(b[0u64]).to_u64() | (std.f32.to_bits(b[1u64]).to_u64() << 32u64))
+        h = mix_u64(h, std.f32.to_bits(c[0u64]).to_u64() | (std.f32.to_bits(c[1u64]).to_u64() << 32u64))
+        h = hash_f16x4(h, tri.ink_a)
+        h = hash_f16x4(h, tri.ink_b)
+        h = hash_f16x4(h, tri.ink_c)
+        h = hash_resolved_clip(h, rc)
+        t.cur.push(InstDigest { hash: h, px0, py0, px1, py1 })
+    }
+
+    // 3. Text runs
+    for tr in runs {
+        let rc = resolve_text_clip(tr, clips, fb_w, fb_h, eff_scale)
+        let px0 = if rc.valid { rc.px0 } else { 0 }
+        let py0 = if rc.valid { rc.py0 } else { 0 }
+        let px1 = if rc.valid { rc.px1 } else { 0 }
+        let py1 = if rc.valid { rc.py1 } else { 0 }
+        let rgba_u32 = tr.rgba[0u64].to_u32()
+            | (tr.rgba[1u64].to_u32() << 8u32)
+            | (tr.rgba[2u64].to_u32() << 16u32)
+            | (tr.rgba[3u64].to_u32() << 24u32)
+        let pack = tr.size_milli.to_u64()
+            | (tr.face.to_u64() << 16u64)
+            | (tr.align.to_u64() << 24u64)
+            | (rgba_u32.to_u64() << 32u64)
+        let h = mix_u64(0x94D049BB133111EBu64, pack)
+        h = hash_f32x4(h, tr.rect)
+        let sh = std.simd.f32x2.to_array(tr.shift)
+        h = mix_u64(h, std.f32.to_bits(sh[0u64]).to_u64() | (std.f32.to_bits(sh[1u64]).to_u64() << 32u64))
+        h = hash_resolved_clip(h, rc)
+        let off = tr.byte_off.to_u64()
+        let len = tr.byte_len.to_u64()
+        if off + len <= text_bytes.len {
+            h = hash_bytes_slice(h, text_bytes[off..off + len])
+        }
+        t.cur.push(InstDigest { hash: h, px0, py0, px1, py1 })
+    }
+
+    // 4. Strokes
+    for s in strokes {
+        let meta = std.simd.u32x4.to_array(s.meta)
+        let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, eff_scale)
+        let ctrl = std.simd.f32x4.to_array(s.ctrl)
+        let end_w = std.simd.f32x4.to_array(s.end_w)
+        let pad = max_f32(end_w[2u64], 0.0) + 2.0
+        let is_arc = meta[3u64] == ui.engine.STROKE_ARC
+        let lo_x = if is_arc { ctrl[0u64] - (end_w[0u64] + pad) } else { min_f32(ctrl[0u64], min_f32(ctrl[2u64], end_w[0u64])) - pad }
+        let lo_y = if is_arc { ctrl[1u64] - (end_w[0u64] + pad) } else { min_f32(ctrl[1u64], min_f32(ctrl[3u64], end_w[1u64])) - pad }
+        let hi_x = if is_arc { ctrl[0u64] + (end_w[0u64] + pad) } else { max_f32(ctrl[0u64], max_f32(ctrl[2u64], end_w[0u64])) + pad }
+        let hi_y = if is_arc { ctrl[1u64] + (end_w[0u64] + pad) } else { max_f32(ctrl[1u64], max_f32(ctrl[3u64], end_w[1u64])) + pad }
+        let px0 = if rc.valid { floor_px(lo_x * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py0 = if rc.valid { floor_px(lo_y * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let px1 = if rc.valid { ceil_px(hi_x * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py1 = if rc.valid { ceil_px(hi_y * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let h = mix_u64(0xBF58476D1CE4E5B9u64, (meta[2u64].to_u64() << 32u64) | meta[3u64].to_u64())
+        h = mix_u64(h, (meta[0u64].to_u64() << 32u64) | meta[1u64].to_u64())
+        h = hash_f32x4(h, s.ctrl)
+        h = hash_f32x4(h, s.end_w)
+        h = hash_f16x4(h, s.arc)
+        h = hash_f16x4(h, s.ink)
+        h = hash_resolved_clip(h, rc)
+        t.cur.push(InstDigest { hash: h, px0, py0, px1, py1 })
+    }
+
+    // 5. Images
+    for im in images {
+        let rc = resolve_flagged_clip(im.flags, im.clip, clips, fb_w, fb_h, eff_scale)
+        let rect = std.simd.f32x4.to_array(im.rect)
+        let px0 = if rc.valid { floor_px(rect[0u64] * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py0 = if rc.valid { floor_px(rect[1u64] * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let px1 = if rc.valid { ceil_px((rect[0u64] + rect[2u64]) * eff_scale, rc.px0, rc.px1) } else { 0 }
+        let py1 = if rc.valid { ceil_px((rect[1u64] + rect[3u64]) * eff_scale, rc.py0, rc.py1) } else { 0 }
+        let h = mix_u64(0xD1B54A32D192ED03u64, (im.image.to_u64() << 32u64) | im.flags.to_u64())
+        h = hash_f32x4(h, im.rect)
+        h = hash_f32x4(h, im.uv)
+        h = hash_f16x4(h, im.tint)
+        h = hash_resolved_clip(h, rc)
+        t.cur.push(InstDigest { hash: h, px0, py0, px1, py1 })
+    }
+
+    let need_full = !t.valid || t.width != width || t.height != height || t.scale_bits != scale_bits
+    let dmg = if need_full {
+        DamageRect.full(width, height)
+    } else {
+        let d = DamageRect.empty()
+        let prev_n = t.prev.len()
+        let cur_n = t.cur.len()
+        if prev_n == cur_n {
+            for i in 0u64..cur_n {
+                let a = t.prev[i]
+                let b = t.cur[i]
+                if a != b {
+                    d = union_digest_box(d, a)
+                    d = union_digest_box(d, b)
+                }
+            }
+        } else {
+            let min_n = std.num.min(prev_n, cur_n)
+            let pfx: u64 = 0u64
+            while pfx < min_n && t.prev[pfx] == t.cur[pfx] {
+                pfx += 1u64
+            }
+            let sfx: u64 = 0u64
+            while sfx + pfx < min_n && t.prev[prev_n - 1u64 - sfx] == t.cur[cur_n - 1u64 - sfx] {
+                sfx += 1u64
+            }
+            for i in pfx..(prev_n - sfx) {
+                d = union_digest_box(d, t.prev[i])
+            }
+            for i in pfx..(cur_n - sfx) {
+                d = union_digest_box(d, t.cur[i])
+            }
+        }
+        d.clamp(fb_w, fb_h)
+    }
+
+    // Swap cur -> prev reusing both Vec capacities (0 heap allocations on steady-state frames!)
+    let old_prev = std.mem.replace(mut t.prev, [])
+    let new_prev = std.mem.replace(mut t.cur, move old_prev)
+    t.prev = move new_prev
+    t.valid = true
+    t.width = width
+    t.height = height
+    t.scale_bits = scale_bits
+    dmg
+}
+
 /// Convert linear-premultiplied sRGB `(r_lin, g_lin, b_lin, a)` into straight sRGB `[r, g, b, a]` bytes.
 pub fn lin_premul_to_srgb_u8(r_lin: f32, g_lin: f32, b_lin: f32, a: f32) -> [u8; 4] {
     let alpha = ui.clamp01(a)
@@ -64,12 +419,14 @@ priv fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
     if !(v > lo) { lo } else if v >= hi { hi } else { v }
 }
 
+@overflow(wrap)
 @inline(always)
 priv fn div255_round(v: u32) -> u32 {
     let t = v + 128u32
     (t + (t >> 8u32)) >> 8u32
 }
 
+@overflow(wrap)
 @inline(always)
 priv fn blend_bgra(mut fb: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8) {
     if a == 0u8 { return }
@@ -97,6 +454,7 @@ priv fn blend_bgra(mut fb: Vec<u8>, idx: u64, r: u8, g: u8, b: u8, a: u8) {
     }
 }
 
+@overflow(wrap)
 priv fn fill_bgra_span(mut dst: [u8], b: u8, g: u8, r: u8, a: u8) {
     let n = dst.len
     if n < 4u64 { return }
@@ -116,11 +474,83 @@ priv fn fill_bgra_span(mut dst: [u8], b: u8, g: u8, r: u8, a: u8) {
             at += 32u64
         }
     }
+    if at + 16u64 <= n {
+        let pat16 = std.simd.u8x16.from_array([
+            b, g, r, a, b, g, r, a, b, g, r, a, b, g, r, a,
+        ])
+        std.simd.u8x16.store_slice(pat16, mut dst, at)
+        at += 16u64
+    }
     while at + 4u64 <= n {
         dst[at] = b
         dst[at + 1u64] = g
         dst[at + 2u64] = r
         dst[at + 3u64] = a
+        at += 4u64
+    }
+}
+
+/// Fast 8-pixel-at-a-time SIMD SWAR alpha blend over a contiguous BGRA8 horizontal span.
+@overflow(wrap)
+priv fn blend_bgra_span(mut dst: [u8], b: u8, g: u8, r: u8, a: u8) {
+    if a == 0u8 { return }
+    if a == 255u8 {
+        fill_bgra_span(mut dst, b, g, r, 255u8)
+        return
+    }
+    let n = dst.len
+    if n < 4u64 { return }
+    let sa = a.to_u32()
+    let inv = 255u32 - sa
+    let sb = b.to_u32() * sa
+    let sg = g.to_u32() * sa
+    let sr = r.to_u32() * sa
+    let at: u64 = 0u64
+
+    if n >= 32u64 {
+        let mask_rb = std.simd.u32x8.splat(0x00FF00FFu32)
+        let mask_g = std.simd.u32x8.splat(0x000000FFu32)
+        let round_rb = std.simd.u32x8.splat(0x00800080u32)
+        let round_s = std.simd.u32x8.splat(128u32)
+        let inv_v = std.simd.u32x8.splat(inv)
+        let sa_v = std.simd.u32x8.splat(sa)
+        let max_a = std.simd.u32x8.splat(255u32)
+        let src_rb_v = std.simd.u32x8.splat((sr << 16u32) | sb)
+        let src_g_v = std.simd.u32x8.splat(sg)
+        let shift8 = std.simd.u32x8.splat(8u32)
+        let shift24 = std.simd.u32x8.splat(24u32)
+
+        while at + 32u64 <= n {
+            let dv = std.simd.u32x8.load(dst, at)
+            let drb = dv & mask_rb
+            let trb = src_rb_v + drb * inv_v + round_rb
+            let orb = ((trb + ((trb >> shift8) & mask_rb)) >> shift8) & mask_rb
+
+            let dg = (dv >> shift8) & mask_g
+            let tg = src_g_v + dg * inv_v + round_s
+            let og = ((tg + (tg >> shift8)) >> shift8) << shift8
+
+            let da = dv >> shift24
+            let ta = da * inv_v + round_s
+            let oa = std.simd.u32x8.min(sa_v + ((ta + (ta >> shift8)) >> shift8), max_a) << shift24
+
+            std.simd.u32x8.store(orb | og | oa, mut dst, at)
+            at += 32u64
+        }
+    }
+
+    while at + 4u64 <= n {
+        let db = dst[at].to_u32()
+        let dg = dst[at + 1u64].to_u32()
+        let dr = dst[at + 2u64].to_u32()
+        let da = dst[at + 3u64]
+        dst[at] = div255_round(sb + db * inv).to_u8()
+        dst[at + 1u64] = div255_round(sg + dg * inv).to_u8()
+        dst[at + 2u64] = div255_round(sr + dr * inv).to_u8()
+        if da != 255u8 {
+            let out_a = sa + div255_round(da.to_u32() * inv)
+            dst[at + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
+        }
         at += 4u64
     }
 }
@@ -279,6 +709,39 @@ priv fn resolve_flagged_clip(
     resolve_inline_clip(inline_clip, fb_w, fb_h, scale)
 }
 
+@inline(always)
+priv fn intersect_clip_damage(rc: ResolvedClip, dmg: DamageRect) -> ResolvedClip {
+    if !rc.valid || dmg.is_empty() { return clip_empty() }
+    let dx0 = dmg.x
+    let dy0 = dmg.y
+    let dx1 = dmg.x + dmg.w
+    let dy1 = dmg.y + dmg.h
+    let px0 = if rc.px0 > dx0 { rc.px0 } else { dx0 }
+    let py0 = if rc.py0 > dy0 { rc.py0 } else { dy0 }
+    let px1 = if rc.px1 < dx1 { rc.px1 } else { dx1 }
+    let py1 = if rc.py1 < dy1 { rc.py1 } else { dy1 }
+    if px0 >= px1 || py0 >= py1 {
+        return clip_empty()
+    }
+    ResolvedClip {
+        valid: true
+        active: rc.active
+        x0: rc.x0
+        y0: rc.y0
+        x1: rc.x1
+        y1: rc.y1
+        px0
+        py0
+        px1
+        py1
+        has_radii: rc.has_radii
+        r_tl: rc.r_tl
+        r_tr: rc.r_tr
+        r_br: rc.r_br
+        r_bl: rc.r_bl
+    }
+}
+
 priv fn intersect_clip_aabb(rc: ResolvedClip, x0: f32, y0: f32, x1: f32, y1: f32, fb_w: i32, fb_h: i32, scale: f32) -> ResolvedClip {
     if !rc.valid { return rc }
     let nx0 = if rc.active { max_f32(rc.x0, x0) } else { x0 }
@@ -403,6 +866,7 @@ priv fn shadow_box_alpha(px: f32, py: f32, hx: f32, hy: f32, rad: f32, sigma: f3
 
 // --- QuadInst rasterizer ---
 
+@overflow(wrap)
 priv fn fill_solid_rect_fast(
     mut fb: Vec<u8>,
     fb_w: i32,
@@ -430,38 +894,23 @@ priv fn fill_solid_rect_fast(
                 fill_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), b, g, r, 255u8)
             }
         }
+    } else if bx0 == 0u64 && bx1 == stride {
+        blend_bgra_span(mut fb.slice_mut(uy0 * stride, uy1 * stride), b, g, r, a)
     } else {
-        let sa = a.to_u32()
-        let inv = 255u32 - sa
-        let sb = b.to_u32() * sa
-        let sg = g.to_u32() * sa
-        let sr = r.to_u32() * sa
         for py in uy0..uy1 {
-            let idx = py * stride + bx0
-            let end_idx = py * stride + bx1
-            while idx < end_idx {
-                let db = fb[idx].to_u32()
-                let dg = fb[idx + 1u64].to_u32()
-                let dr = fb[idx + 2u64].to_u32()
-                let da = fb[idx + 3u64]
-                fb[idx] = div255_round(sb + db * inv).to_u8()
-                fb[idx + 1u64] = div255_round(sg + dg * inv).to_u8()
-                fb[idx + 2u64] = div255_round(sr + dr * inv).to_u8()
-                if da != 255u8 {
-                    let out_a = sa + div255_round(da.to_u32() * inv)
-                    fb[idx + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
-                }
-                idx += 4u64
-            }
+            let row = py * stride
+            blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), b, g, r, a)
         }
     }
 }
 
+@overflow(wrap)
 priv fn draw_quad(
     mut fb: Vec<u8>,
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     q: ui.engine.QuadInst,
     clips: [ui.engine.ClipRect],
 ) {
@@ -475,7 +924,7 @@ priv fn draw_quad(
     }
     if !(rw > 0.0 && rh > 0.0) { return }
 
-    let rc = resolve_flagged_clip(q.flags, q.clip, clips, fb_w, fb_h, scale)
+    let rc = intersect_clip_damage(resolve_flagged_clip(q.flags, q.clip, clips, fb_w, fb_h, scale), dmg)
     if !rc.valid { return }
 
     let fill_lin = unpack_f16x4(q.fill)
@@ -517,13 +966,9 @@ priv fn draw_quad(
         let iy1 = if ry1 - bpx < y1 { if ry1 - bpx > iy0 { ry1 - bpx } else { iy0 } } else { y1 }
         // Fill interior first, then 4 border strips (border covers outer bpx edge cleanly).
         fill_solid_rect_fast(mut fb, fb_w, ix0, iy0, ix1, iy1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
-        // Top strip
         fill_solid_rect_fast(mut fb, fb_w, x0, y0, x1, iy0, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
-        // Bottom strip
         fill_solid_rect_fast(mut fb, fb_w, x0, iy1, x1, y1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
-        // Left strip
         fill_solid_rect_fast(mut fb, fb_w, x0, iy0, ix0, iy1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
-        // Right strip
         fill_solid_rect_fast(mut fb, fb_w, ix1, iy0, x1, iy1, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], brd_srgb[3u64])
         return
     }
@@ -551,11 +996,11 @@ priv fn draw_quad(
     let stride = fb_w.to_u64() * 4u64
     let inv_2aa = 0.5 / max_f32(aa, 1.0e-5)
 
-    // Fast flat-interior skip for rounded/bordered/shadowed QUAD_RECTs:
-    // 1. Middle flat band `[in_x0, in_x1) x [in_y0, in_y1)` spans full width minus border/AA inset.
-    // 2. Top & bottom center flat bands `[top_x0, top_x1) x [edge_y0, in_y0)` and
-    //    `[bot_x0, bot_x1) x [in_y1, edge_y1)` span between corner arcs so ONLY the 4 tiny corners
-    //    and 1-2px border strips evaluate per-pixel SDF!
+    // Fast flat-interior + 1D straight-edge skip for rounded/bordered/shadowed QUAD_RECTs:
+    // 1. Middle, top-center, and bottom-center interior bands use SIMD `fill_solid_rect_fast`.
+    // 2. When `!has_shadow && !rc.has_radii`, straight top/bottom border spans evaluate 1D SDF ONCE per row
+    //    and SIMD-fill the whole span; straight left/right border strips evaluate 1D SDF ONCE per column
+    //    and fill down `[in_y0, in_y1)`. ONLY the 4 tiny corner boxes evaluate 2D SDF!
     let can_fast_interior = q.kind == ui.engine.QUAD_RECT
         && !rc.has_radii
         && (!has_shadow || fill_srgb[3u64] == 255u8)
@@ -572,14 +1017,23 @@ priv fn draw_quad(
     let has_top_mid = false
     let has_bot_mid = false
     let has_center_mid = false
+    let skip_all_mid_rows = false
+    let skip_top_edge_mid = false
+    let skip_bot_edge_mid = false
+
     if can_fast_interior {
         let safe_clip_x0 = if rc.active { ceil_px(rc.x0 * scale, px0, px1) } else { px0 }
         let safe_clip_x1 = if rc.active { floor_px(rc.x1 * scale, safe_clip_x0, px1) } else { px1 }
         let safe_clip_y0 = if rc.active { ceil_px(rc.y0 * scale, py0, py1) } else { py0 }
         let safe_clip_y1 = if rc.active { floor_px(rc.y1 * scale, safe_clip_y0, py1) } else { py1 }
         let inset_edge = (if has_border { bw } else { 0.0 }) + aa + 0.5 * inv_scale
-        let top_r = max_f32(r4[0u64], r4[1u64])
-        let bot_r = max_f32(r4[2u64], r4[3u64])
+        let min_half = min_f32(hx, hy)
+        let r_tl_eff = min_f32(max_f32(r4[0u64], 0.0), min_half)
+        let r_tr_eff = min_f32(max_f32(r4[1u64], 0.0), min_half)
+        let r_br_eff = min_f32(max_f32(r4[2u64], 0.0), min_half)
+        let r_bl_eff = min_f32(max_f32(r4[3u64], 0.0), min_half)
+        let top_r = max_f32(r_tl_eff, r_tr_eff)
+        let bot_r = max_f32(r_br_eff, r_bl_eff)
         let inset_top = max_f32(top_r, inset_edge) + 0.5 * inv_scale
         let inset_bot = max_f32(bot_r, inset_edge) + 0.5 * inv_scale
         in_x0 = ceil_px((rx + inset_edge) * scale, safe_clip_x0, safe_clip_x1)
@@ -594,8 +1048,8 @@ priv fn draw_quad(
         }
         edge_y0 = ceil_px((ry + inset_edge) * scale, safe_clip_y0, in_y0)
         edge_y1 = floor_px((ry + rh - inset_edge) * scale, in_y1, safe_clip_y1)
-        let tl_in = max_f32(r4[0u64], inset_edge) + 0.5 * inv_scale
-        let tr_in = max_f32(r4[1u64], inset_edge) + 0.5 * inv_scale
+        let tl_in = max_f32(r_tl_eff, inset_edge) + 0.5 * inv_scale
+        let tr_in = max_f32(r_tr_eff, inset_edge) + 0.5 * inv_scale
         top_x0 = ceil_px((rx + tl_in) * scale, safe_clip_x0, safe_clip_x1)
         top_x1 = floor_px((rx + rw - tr_in) * scale, top_x0, safe_clip_x1)
         if edge_y0 < in_y0 && top_x0 < top_x1 {
@@ -604,8 +1058,8 @@ priv fn draw_quad(
                 fill_solid_rect_fast(mut fb, fb_w, top_x0, edge_y0, top_x1, in_y0, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
             }
         }
-        let bl_in = max_f32(r4[3u64], inset_edge) + 0.5 * inv_scale
-        let br_in = max_f32(r4[2u64], inset_edge) + 0.5 * inv_scale
+        let bl_in = max_f32(r_bl_eff, inset_edge) + 0.5 * inv_scale
+        let br_in = max_f32(r_br_eff, inset_edge) + 0.5 * inv_scale
         bot_x0 = ceil_px((rx + bl_in) * scale, safe_clip_x0, safe_clip_x1)
         bot_x1 = floor_px((rx + rw - br_in) * scale, bot_x0, safe_clip_x1)
         if in_y1 < edge_y1 && bot_x0 < bot_x1 {
@@ -614,10 +1068,154 @@ priv fn draw_quad(
                 fill_solid_rect_fast(mut fb, fb_w, bot_x0, in_y1, bot_x1, edge_y1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
             }
         }
+
+        // Fast 1D straight border strips when unshadowed and within clip bounds!
+        if !has_shadow && !rc.active {
+            // Top straight edge rows `[py0, edge_y0)` across `[top_x0, top_x1)`
+            if py0 < edge_y0 && top_x0 < top_x1 {
+                skip_top_edge_mid = true
+                let bx0 = top_x0.to_u64() * 4u64
+                let bx1 = top_x1.to_u64() * 4u64
+                let y = py0
+                while y < edge_y0 {
+                    let rel_y = (y.to_f32() + 0.5) * inv_scale - cy
+                    let d = std.f32.abs(rel_y) - hy
+                    let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
+                    if fill_cov > 0.0005 {
+                        let row = y.to_u64() * stride
+                        if has_border {
+                            let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
+                            let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                            let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                            if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 {
+                                blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), fill_srgb[2u64], fill_srgb[1u64], fill_srgb[0u64], scale_u8_cov(fill_srgb[3u64], body_cov))
+                            }
+                            if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 {
+                                blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), brd_srgb[2u64], brd_srgb[1u64], brd_srgb[0u64], scale_u8_cov(brd_srgb[3u64], ring_cov))
+                            }
+                        } else if fill_srgb[3u64] > 0u8 {
+                            blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), fill_srgb[2u64], fill_srgb[1u64], fill_srgb[0u64], scale_u8_cov(fill_srgb[3u64], fill_cov))
+                        }
+                    }
+                    y += 1
+                }
+            }
+
+            // Bottom straight edge rows `[edge_y1, py1)` across `[bot_x0, bot_x1)`
+            if edge_y1 < py1 && bot_x0 < bot_x1 {
+                skip_bot_edge_mid = true
+                let bx0 = bot_x0.to_u64() * 4u64
+                let bx1 = bot_x1.to_u64() * 4u64
+                let y = edge_y1
+                while y < py1 {
+                    let rel_y = (y.to_f32() + 0.5) * inv_scale - cy
+                    let d = std.f32.abs(rel_y) - hy
+                    let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
+                    if fill_cov > 0.0005 {
+                        let row = y.to_u64() * stride
+                        if has_border {
+                            let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
+                            let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                            let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                            if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 {
+                                blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), fill_srgb[2u64], fill_srgb[1u64], fill_srgb[0u64], scale_u8_cov(fill_srgb[3u64], body_cov))
+                            }
+                            if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 {
+                                blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), brd_srgb[2u64], brd_srgb[1u64], brd_srgb[0u64], scale_u8_cov(brd_srgb[3u64], ring_cov))
+                            }
+                        } else if fill_srgb[3u64] > 0u8 {
+                            blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), fill_srgb[2u64], fill_srgb[1u64], fill_srgb[0u64], scale_u8_cov(fill_srgb[3u64], fill_cov))
+                        }
+                    }
+                    y += 1
+                }
+            }
+
+            // Left & right straight vertical strips across `[in_y0, in_y1)` -> 1D SDF evaluated ONCE per column!
+            if has_center_mid && in_y0 < in_y1 {
+                skip_all_mid_rows = true
+                // Left vertical columns `[px0, in_x0)`
+                let x = px0
+                while x < in_x0 {
+                    let rel_x = (x.to_f32() + 0.5) * inv_scale - cx
+                    let d = std.f32.abs(rel_x) - hx
+                    let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
+                    if fill_cov > 0.0005 {
+                        let x_off = x.to_u64() * 4u64
+                        if has_border {
+                            let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
+                            let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                            let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                            let ba = if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 { scale_u8_cov(fill_srgb[3u64], body_cov) } else { 0u8 }
+                            let ra = if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 { scale_u8_cov(brd_srgb[3u64], ring_cov) } else { 0u8 }
+                            if ba > 0u8 || ra > 0u8 {
+                                let y = in_y0
+                                while y < in_y1 {
+                                    let idx = y.to_u64() * stride + x_off
+                                    if ba > 0u8 { blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], ba) }
+                                    if ra > 0u8 { blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], ra) }
+                                    y += 1
+                                }
+                            }
+                        } else if fill_srgb[3u64] > 0u8 {
+                            let fa = scale_u8_cov(fill_srgb[3u64], fill_cov)
+                            if fa > 0u8 {
+                                let y = in_y0
+                                while y < in_y1 {
+                                    blend_bgra(mut fb, y.to_u64() * stride + x_off, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fa)
+                                    y += 1
+                                }
+                            }
+                        }
+                    }
+                    x += 1
+                }
+                // Right vertical columns `[in_x1, px1)`
+                x = in_x1
+                while x < px1 {
+                    let rel_x = (x.to_f32() + 0.5) * inv_scale - cx
+                    let d = std.f32.abs(rel_x) - hx
+                    let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
+                    if fill_cov > 0.0005 {
+                        let x_off = x.to_u64() * 4u64
+                        if has_border {
+                            let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
+                            let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                            let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                            let ba = if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 { scale_u8_cov(fill_srgb[3u64], body_cov) } else { 0u8 }
+                            let ra = if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 { scale_u8_cov(brd_srgb[3u64], ring_cov) } else { 0u8 }
+                            if ba > 0u8 || ra > 0u8 {
+                                let y = in_y0
+                                while y < in_y1 {
+                                    let idx = y.to_u64() * stride + x_off
+                                    if ba > 0u8 { blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], ba) }
+                                    if ra > 0u8 { blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], ra) }
+                                    y += 1
+                                }
+                            }
+                        } else if fill_srgb[3u64] > 0u8 {
+                            let fa = scale_u8_cov(fill_srgb[3u64], fill_cov)
+                            if fa > 0u8 {
+                                let y = in_y0
+                                while y < in_y1 {
+                                    blend_bgra(mut fb, y.to_u64() * stride + x_off, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fa)
+                                    y += 1
+                                }
+                            }
+                        }
+                    }
+                    x += 1
+                }
+            }
+        }
     }
 
     let py = py0
     while py < py1 {
+        if skip_all_mid_rows && py == in_y0 {
+            py = in_y1
+            if py >= py1 { break }
+        }
         let pt_y = (py.to_f32() + 0.5) * inv_scale
         let rel_y = pt_y - cy
         let row = py.to_u64() * stride
@@ -626,12 +1224,16 @@ priv fn draw_quad(
         if has_center_mid && py >= in_y0 && py < in_y1 {
             skip_x0 = in_x0
             skip_x1 = in_x1
-        } else if has_top_mid && py >= edge_y0 && py < in_y0 {
-            skip_x0 = top_x0
-            skip_x1 = top_x1
-        } else if has_bot_mid && py >= in_y1 && py < edge_y1 {
-            skip_x0 = bot_x0
-            skip_x1 = bot_x1
+        } else if py < in_y0 {
+            if (has_top_mid && py >= edge_y0) || (skip_top_edge_mid && py < edge_y0) {
+                skip_x0 = top_x0
+                skip_x1 = top_x1
+            }
+        } else if py >= in_y1 {
+            if (has_bot_mid && py < edge_y1) || (skip_bot_edge_mid && py >= edge_y1) {
+                skip_x0 = bot_x0
+                skip_x1 = bot_x1
+            }
         }
         let px = px0
         while px < px1 {
@@ -754,11 +1356,12 @@ priv fn draw_tri(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     t: ui.engine.TriInst,
     clips: [ui.engine.ClipRect],
 ) {
     let meta = std.simd.u32x4.to_array(t.meta)
-    let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale)
+    let rc = intersect_clip_damage(resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale), dmg)
     if !rc.valid { return }
 
     let a_arr = std.simd.f32x2.to_array(t.a)
@@ -887,11 +1490,12 @@ priv fn draw_stroke(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     s: ui.engine.StrokeInst,
     clips: [ui.engine.ClipRect],
 ) {
     let meta = std.simd.u32x4.to_array(s.meta)
-    let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale)
+    let rc = intersect_clip_damage(resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale), dmg)
     if !rc.valid { return }
 
     let ctrl = std.simd.f32x4.to_array(s.ctrl)
@@ -1081,6 +1685,7 @@ priv fn draw_image(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     im: ui.engine.ImageInst,
     clips: [ui.engine.ClipRect],
     uploaded_images: Map<u64, UploadedImage>,
@@ -1098,7 +1703,7 @@ priv fn draw_image(
     let rh = rect[3u64]
     if !(rw > 0.0 && rh > 0.0) || !std.f32.is_finite(rx) || !std.f32.is_finite(ry) { return }
 
-    let rc = resolve_flagged_clip(im.flags, im.clip, clips, fb_w, fb_h, scale)
+    let rc = intersect_clip_damage(resolve_flagged_clip(im.flags, im.clip, clips, fb_w, fb_h, scale), dmg)
     if !rc.valid { return }
 
     let tint_lin = unpack_f16x4(im.tint)
@@ -1311,6 +1916,7 @@ priv fn blit_fallback_glyph(
     }
 }
 
+@overflow(wrap)
 priv fn blit_raster_glyph(
     mut fb: Vec<u8>,
     fb_w: i32,
@@ -1319,6 +1925,7 @@ priv fn blit_raster_glyph(
     rg: font_raster.RasterGlyph,
     pen_x: f32,
     base_y: f32,
+    base_y_px: i32,
     x_off: f32,
     y_off: f32,
     rgba: [u8; 4],
@@ -1330,7 +1937,11 @@ priv fn blit_raster_glyph(
     if rg.alpha.len() < need { return }
 
     let gx0 = clamp_i32_range(std.f32.floor((pen_x + x_off) * scale), -100000, 100000) + rg.bearing_x
-    let gy0 = clamp_i32_range(std.f32.round((base_y - y_off) * scale), -100000, 100000) - rg.bearing_y
+    let gy0 = if y_off == 0.0 {
+        base_y_px - rg.bearing_y
+    } else {
+        clamp_i32_range(std.f32.round((base_y - y_off) * scale), -100000, 100000) - rg.bearing_y
+    }
 
     let x_start = if gx0 < rc.px0 { rc.px0 - gx0 } else { 0 }
     let y_start = if gy0 < rc.py0 { rc.py0 - gy0 } else { 0 }
@@ -1364,20 +1975,55 @@ priv fn blit_raster_glyph(
             let row_alpha = alpha[srow..srow + span_cols]
             let col: u64 = 0u64
             let di: u64 = 0u64
-            while col < span_cols {
-                let cov_u8 = row_alpha[col]
-                if cov_u8 > 0u8 {
-                    let sa: u32 = if opaque_fg {
-                        cov_u8.to_u32()
-                    } else {
-                        div255_round(cov_u8.to_u32() * base_a)
+            if opaque_fg {
+                // Fast opaque-foreground loop: skip 4 transparent pixels at a time
+                while col + 4u64 <= span_cols {
+                    let a0 = row_alpha[col]
+                    let a1 = row_alpha[col + 1u64]
+                    let a2 = row_alpha[col + 2u64]
+                    let a3 = row_alpha[col + 3u64]
+                    if (a0 | a1 | a2 | a3) == 0u8 {
+                        col += 4u64
+                        di += 16u64
+                        continue
                     }
-                    if sa == 255u32 {
+                    let k: u64 = 0u64
+                    while k < 4u64 {
+                        let cov_u8 = row_alpha[col + k]
+                        if cov_u8 == 255u8 {
+                            row_dst[di] = fg_b
+                            row_dst[di + 1u64] = fg_g
+                            row_dst[di + 2u64] = fg_r
+                            row_dst[di + 3u64] = 255u8
+                        } else if cov_u8 > 0u8 {
+                            let sa = cov_u8.to_u32()
+                            let inv = 255u32 - sa
+                            let db = row_dst[di].to_u32()
+                            let dg = row_dst[di + 1u64].to_u32()
+                            let dr = row_dst[di + 2u64].to_u32()
+                            let da = row_dst[di + 3u64]
+                            row_dst[di] = div255_round(fg_b32 * sa + db * inv).to_u8()
+                            row_dst[di + 1u64] = div255_round(fg_g32 * sa + dg * inv).to_u8()
+                            row_dst[di + 2u64] = div255_round(fg_r32 * sa + dr * inv).to_u8()
+                            if da != 255u8 {
+                                let out_a = sa + div255_round(da.to_u32() * inv)
+                                row_dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
+                            }
+                        }
+                        di += 4u64
+                        k += 1u64
+                    }
+                    col += 4u64
+                }
+                while col < span_cols {
+                    let cov_u8 = row_alpha[col]
+                    if cov_u8 == 255u8 {
                         row_dst[di] = fg_b
                         row_dst[di + 1u64] = fg_g
                         row_dst[di + 2u64] = fg_r
                         row_dst[di + 3u64] = 255u8
-                    } else if sa > 0u32 {
+                    } else if cov_u8 > 0u8 {
+                        let sa = cov_u8.to_u32()
                         let inv = 255u32 - sa
                         let db = row_dst[di].to_u32()
                         let dg = row_dst[di + 1u64].to_u32()
@@ -1391,9 +2037,37 @@ priv fn blit_raster_glyph(
                             row_dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
                         }
                     }
+                    di += 4u64
+                    col += 1u64
                 }
-                di += 4u64
-                col += 1u64
+            } else {
+                while col < span_cols {
+                    let cov_u8 = row_alpha[col]
+                    if cov_u8 > 0u8 {
+                        let sa = div255_round(cov_u8.to_u32() * base_a)
+                        if sa == 255u32 {
+                            row_dst[di] = fg_b
+                            row_dst[di + 1u64] = fg_g
+                            row_dst[di + 2u64] = fg_r
+                            row_dst[di + 3u64] = 255u8
+                        } else if sa > 0u32 {
+                            let inv = 255u32 - sa
+                            let db = row_dst[di].to_u32()
+                            let dg = row_dst[di + 1u64].to_u32()
+                            let dr = row_dst[di + 2u64].to_u32()
+                            let da = row_dst[di + 3u64]
+                            row_dst[di] = div255_round(fg_b32 * sa + db * inv).to_u8()
+                            row_dst[di + 1u64] = div255_round(fg_g32 * sa + dg * inv).to_u8()
+                            row_dst[di + 2u64] = div255_round(fg_r32 * sa + dr * inv).to_u8()
+                            if da != 255u8 {
+                                let out_a = sa + div255_round(da.to_u32() * inv)
+                                row_dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
+                            }
+                        }
+                    }
+                    di += 4u64
+                    col += 1u64
+                }
             }
             row_i += 1
         }
@@ -1431,7 +2105,7 @@ priv fn draw_glyph_slice(
     fb_w: i32,
     scale: f32,
     rc: ResolvedClip,
-    glyphs: Vec<font_raster.ShapedGlyph>,
+    glyphs: [font_raster.ShapedGlyph],
     start_ix: u64,
     end_ix: u64,
     start_x: f32,
@@ -1441,13 +2115,21 @@ priv fn draw_glyph_slice(
     fonts: font_raster.FaceSet,
     mut glyph_cache: font_raster.GlyphCache,
 ) {
+    let base_y_px = clamp_i32_range(std.f32.round(base_y * scale), -100000, 100000)
+    let clamped_sz = if size_px < 1.0 { 1.0 } else if size_px > 1024.0 { 1024.0 } else { size_px }
+    let size_q4_shifted = ((clamped_sz * 4.0 + 0.5).to_u64() & 0xFFFFu64) << 40u64
     let pen = start_x
     for i in start_ix..end_ix {
         let g = glyphs[i]
-        let key = font_raster.GlyphCache.raster_key(g.face_slot, g.gid, g.codepoint, size_px)
+        let glyph_bits = if g.gid != 0u16 {
+            g.gid.to_u64()
+        } else {
+            (1u64 << 39u64) | (g.codepoint.to_u64() & 0x1F_FFFFu64)
+        }
+        let key = (g.face_slot.to_u64() << 56u64) | size_q4_shifted | glyph_bits
         let hit = if glyph_cache.get_raster_view(key) is .Some(rg) {
             if rg.width > 0u32 && rg.height > 0u32 {
-                blit_raster_glyph(mut fb, fb_w, scale, rc, rg, pen, base_y, g.x_offset, g.y_offset, rgba)
+                blit_raster_glyph(mut fb, fb_w, scale, rc, rg, pen, base_y, base_y_px, g.x_offset, g.y_offset, rgba)
             } else if g.codepoint > 32u32 && g.codepoint < 127u32 {
                 blit_fallback_glyph(mut fb, fb_w, scale, rc, g.codepoint, pen + g.x_offset, base_y - g.y_offset, size_px, rgba)
             }
@@ -1460,13 +2142,21 @@ priv fn draw_glyph_slice(
         } else {
             let rg = glyph_cache.rasterize(fonts, g.face_slot, g.gid, g.codepoint, size_px)
             if rg.width > 0u32 && rg.height > 0u32 {
-                blit_raster_glyph(mut fb, fb_w, scale, rc, rg, pen, base_y, g.x_offset, g.y_offset, rgba)
+                blit_raster_glyph(mut fb, fb_w, scale, rc, rg, pen, base_y, base_y_px, g.x_offset, g.y_offset, rgba)
             } else if g.codepoint > 32u32 && g.codepoint < 127u32 {
                 blit_fallback_glyph(mut fb, fb_w, scale, rc, g.codepoint, pen + g.x_offset, base_y - g.y_offset, size_px, rgba)
             }
         }
         pen += g.x_advance
     }
+}
+
+@inline(always)
+priv fn slice_has_newline(s: [u8]) -> bool {
+    for b in s {
+        if b == 10u8 { return true }
+    }
+    false
 }
 
 priv fn prewarm_frame_text(
@@ -1476,55 +2166,70 @@ priv fn prewarm_frame_text(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     fonts: font_raster.FaceSet,
     mut glyph_cache: font_raster.GlyphCache,
 ) {
-    if runs.len == 0u64 { return }
+    if runs.len == 0u64 || dmg.is_empty() { return }
     glyph_cache.sync_face_set(fonts)
     let requests: Vec<font_raster.ShapeRequest> = []
+    let last_face: u8 = 255u8
+    let last_size_milli: u16 = 0u16
+    let cached_bucket: u64 = 0u64
+    let cached_line_h: f32 = 18.0
+    let cached_size_pt: f32 = 16.0
+
     for tr in runs {
         if tr.size_milli == 0u16 || tr.byte_len == 0u32 || tr.rgba[3u64] == 0u8 { continue }
         let off = tr.byte_off.to_u64()
         let len = tr.byte_len.to_u64()
         if off + len > text_bytes.len { continue }
         let rect = std.simd.f32x4.to_array(tr.rect)
-        let rx = rect[0u64]
-        let ry = rect[1u64]
         let rw = rect[2u64]
         let rh = rect[3u64]
+        if !(rw > 1.0 && rh > 1.0) { continue }
+
+        if tr.face != last_face || tr.size_milli != last_size_milli {
+            let raw_pt = tr.size_milli.to_f32() / 16.0
+            cached_size_pt = if raw_pt < 6.0 { 6.0 } else { raw_pt }
+            cached_bucket = font_raster.GlyphCache.shaped_bucket_key(fonts, tr.face, cached_size_pt)
+            let m = fonts.metrics(tr.face, cached_size_pt)
+            cached_line_h = max_f32(m.line_height, m.ascent + m.descent)
+            last_face = tr.face
+            last_size_milli = tr.size_milli
+        }
+
+        let slice = text_bytes[off..off + len]
+        let may_wrap_h = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && rh > cached_line_h * 1.5
+        // Fast hot-frame skip BEFORE clip resolution when single-line run is already cached!
+        if !may_wrap_h && !slice_has_newline(slice) && glyph_cache.has_shaped_bytes(cached_bucket, slice) {
+            if rw > 20.0 && len.to_f32() * cached_size_pt * 0.65 > rw && !glyph_cache.has_shaped(cached_bucket, "...") {
+                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt: cached_size_pt, text: "..." })
+            }
+            continue
+        }
+
+        let rx = rect[0u64]
+        let ry = rect[1u64]
         if !std.f32.is_finite(rx) || !std.f32.is_finite(ry) || !std.f32.is_finite(rw) || !std.f32.is_finite(rh) {
             continue
         }
-        if !(rw > 1.0 && rh > 1.0) { continue }
-        let rc = resolve_text_clip(tr, clips, fb_w, fb_h, scale)
+        let rc = intersect_clip_damage(resolve_text_clip(tr, clips, fb_w, fb_h, scale), dmg)
         if !rc.valid { continue }
 
-        let raw_pt = tr.size_milli.to_f32() / 16.0
-        let size_pt = if raw_pt < 6.0 { 6.0 } else { raw_pt }
-        let bucket = font_raster.GlyphCache.shaped_bucket_key(fonts, tr.face, size_pt)
-        let m = fonts.metrics(tr.face, size_pt)
-        let line_h = max_f32(m.line_height, m.ascent + m.descent)
-        let slice = text_bytes[off..off + len]
-        let may_wrap_h = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && rh > line_h * 1.5
-        if !may_wrap_h && glyph_cache.has_shaped_bytes(bucket, slice) {
-            if rw > 20.0 && len.to_f32() * size_pt * 0.65 > rw && !glyph_cache.has_shaped(bucket, "...") {
-                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt, text: "..." })
-            }
-            continue
-        }
         let text = std.text.from_utf8_lossy(slice)
-        let wrapped = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && (rh > line_h * 1.5 || text.contains("\n"))
+        let wrapped = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && (rh > cached_line_h * 1.5 || slice_has_newline(slice))
         if !wrapped {
-            if !glyph_cache.has_shaped(bucket, text) {
-                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt, text: text.clone() })
+            if !glyph_cache.has_shaped_bytes(cached_bucket, slice) {
+                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt: cached_size_pt, text: text.clone() })
             }
-            if rw > 20.0 && len.to_f32() * size_pt * 0.65 > rw && !glyph_cache.has_shaped(bucket, "...") {
-                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt, text: "..." })
+            if rw > 20.0 && len.to_f32() * cached_size_pt * 0.65 > rw && !glyph_cache.has_shaped(cached_bucket, "...") {
+                requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt: cached_size_pt, text: "..." })
             }
         } else {
             for para in text.split("\n") {
-                if !para.is_empty() && !glyph_cache.has_shaped(bucket, para) {
-                    requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt, text: para.clone() })
+                if !para.is_empty() && !glyph_cache.has_shaped(cached_bucket, para) {
+                    requests.push(font_raster.ShapeRequest { slot: tr.face, size_pt: cached_size_pt, text: para.clone() })
                 }
             }
         }
@@ -1559,11 +2264,72 @@ priv fn resolve_text_clip(tr: ui.engine.TextRun, clips: [ui.engine.ClipRect], fb
     intersect_clip_aabb(base, tx0, ty0, tx1, ty1, fb_w, fb_h, scale)
 }
 
+priv fn draw_single_line_glyphs(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    scale: f32,
+    rc: ResolvedClip,
+    glyphs: [font_raster.ShapedGlyph],
+    box_x: f32,
+    box_y: f32,
+    rw: f32,
+    rh: f32,
+    align_byte: u8,
+    face: u8,
+    size_pt: f32,
+    size_px: f32,
+    m: font_raster.Metrics,
+    rgba: [u8; 4],
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+    mut ell_buf: Vec<font_raster.ShapedGlyph>,
+) {
+    let tw: f32 = 0.0
+    for g in glyphs { tw += g.x_advance }
+
+    let keep = glyphs.len
+    let draw_ell = false
+    if tw > rw + 1.0 && rw > 20.0 {
+        glyph_cache.shape_cached_into(fonts, face, "...", size_pt, mut ell_buf)
+        let ell_w: f32 = 0.0
+        for eg in ell_buf { ell_w += eg.x_advance }
+        let w: f32 = 0.0
+        keep = 0u64
+        while keep < glyphs.len && w + glyphs[keep].x_advance <= rw - ell_w {
+            w += glyphs[keep].x_advance
+            keep += 1u64
+        }
+        tw = w + ell_w
+        draw_ell = true
+    }
+
+    let align = align_byte & 3u8
+    let ox = box_x
+    if align == 1u8 && tw < rw {
+        ox += (rw - tw) * 0.5
+    } else if align == 2u8 && tw < rw {
+        ox += rw - tw
+    }
+    let base_y: f32 = if (align_byte & ui.engine.RUN_TRIM_CAP) != 0u8 && m.cap_height > 0.0 {
+        box_y + (rh + m.cap_height) * 0.5
+    } else {
+        box_y + (rh + m.ascent - m.descent) * 0.5
+    }
+
+    draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs, 0u64, keep, ox, base_y, size_px, rgba, fonts, mut glyph_cache)
+    if draw_ell {
+        let ell_x = ox
+        for i in 0u64..keep { ell_x += glyphs[i].x_advance }
+        draw_glyph_slice(mut fb, fb_w, scale, rc, ell_buf.view_of(), 0u64, ell_buf.len(), ell_x, base_y, size_px, rgba, fonts, mut glyph_cache)
+    }
+}
+
 priv fn draw_text_run(
     mut fb: Vec<u8>,
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     tr: ui.engine.TextRun,
     text_bytes: [u8],
     clips: [ui.engine.ClipRect],
@@ -1587,7 +2353,7 @@ priv fn draw_text_run(
     }
     if !(rw > 1.0 && rh > 1.0) { return }
 
-    let rc = resolve_text_clip(tr, clips, fb_w, fb_h, scale)
+    let rc = intersect_clip_damage(resolve_text_clip(tr, clips, fb_w, fb_h, scale), dmg)
     if !rc.valid { return }
 
     let sh = std.simd.f32x2.to_array(tr.shift)
@@ -1602,52 +2368,38 @@ priv fn draw_text_run(
     let m = fonts.metrics(tr.face, size_pt)
     let line_h = max_f32(m.line_height, m.ascent + m.descent)
     let align = tr.align & 3u8
-    let text = std.text.from_utf8_lossy(text_bytes[off..off + len])
+    let slice = text_bytes[off..off + len]
+    let has_nl = slice_has_newline(slice)
 
-    let wrapped = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && (rh > line_h * 1.5 || text.contains("\n"))
+    let wrapped = (tr.align & ui.engine.RUN_TRIM_CAP) == 0u8 && (rh > line_h * 1.5 || has_nl)
     if !wrapped {
-        glyph_cache.shape_cached_into(fonts, tr.face, text, size_pt, mut glyphs_buf)
-        let tw: f32 = 0.0
-        for g in glyphs_buf { tw += g.x_advance }
-
-        let keep = glyphs_buf.len()
-        let draw_ell = false
-        if tw > rw + 1.0 && rw > 20.0 {
-            glyph_cache.shape_cached_into(fonts, tr.face, "...", size_pt, mut ell_buf)
-            let ell_w: f32 = 0.0
-            for eg in ell_buf { ell_w += eg.x_advance }
-            let w: f32 = 0.0
-            keep = 0u64
-            while keep < glyphs_buf.len() && w + glyphs_buf[keep].x_advance <= rw - ell_w {
-                w += glyphs_buf[keep].x_advance
-                keep += 1u64
-            }
-            tw = w + ell_w
-            draw_ell = true
-        }
-
-        let ox = box_x
-        if align == 1u8 && tw < rw {
-            ox += (rw - tw) * 0.5
-        } else if align == 2u8 && tw < rw {
-            ox += rw - tw
-        }
-        let base_y: f32 = if (tr.align & ui.engine.RUN_TRIM_CAP) != 0u8 && m.cap_height > 0.0 {
-            box_y + (rh + m.cap_height) * 0.5
-        } else {
-            box_y + (rh + m.ascent - m.descent) * 0.5
-        }
-
-        draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs_buf, 0u64, keep, ox, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
-        if draw_ell {
-            let ell_x = ox
-            for i in 0u64..keep { ell_x += glyphs_buf[i].x_advance }
-            draw_glyph_slice(mut fb, fb_w, scale, rc, ell_buf, 0u64, ell_buf.len(), ell_x, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
-        }
+        // Zero-allocation byte-slice cache lookup (no `from_utf8_lossy` str alloc on hot frames!)
+        glyph_cache.shape_cached_bytes_into(fonts, tr.face, slice, size_pt, mut glyphs_buf)
+        draw_single_line_glyphs(
+            mut fb,
+            fb_w,
+            scale,
+            rc,
+            glyphs_buf.view_of(),
+            box_x,
+            box_y,
+            rw,
+            rh,
+            tr.align,
+            tr.face,
+            size_pt,
+            size_px,
+            m,
+            tr.rgba,
+            fonts,
+            mut glyph_cache,
+            mut ell_buf,
+        )
         return
     }
 
     // Multi-line greedy word wrap (matching text_linux.c).
+    let text = std.text.from_utf8_lossy(slice)
     let bottom = box_y + rh
     let base_y = box_y + line_h - m.descent
     let lines_drawn: u32 = 0u32
@@ -1688,7 +2440,7 @@ priv fn draw_text_run(
             } else if align == 2u8 && line_w < rw {
                 ox += rw - line_w
             }
-            draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs_buf, start, end_i, ox, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
+            draw_glyph_slice(mut fb, fb_w, scale, rc, glyphs_buf.view_of(), start, end_i, ox, base_y, size_px, tr.rgba, fonts, mut glyph_cache)
             lines_drawn += 1u32
             base_y += line_h
             start = next_i
@@ -1733,6 +2485,7 @@ priv fn render_layer(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
     overlay: bool,
     quads: [ui.engine.QuadInst],
     tris: [ui.engine.TriInst],
@@ -1807,7 +2560,7 @@ priv fn render_layer(
         if (q_mask[wi] & bit) != 0u32 {
             for q in quads {
                 if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && quad_band(q) == band {
-                    draw_quad(mut fb, fb_w, fb_h, scale, q, clips)
+                    draw_quad(mut fb, fb_w, fb_h, scale, dmg, q, clips)
                 }
             }
         }
@@ -1815,14 +2568,14 @@ priv fn render_layer(
             for t in tris {
                 let m = std.simd.u32x4.to_array(t.meta)
                 if ((m[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && tri_band(t) == band {
-                    draw_tri(mut fb, fb_w, fb_h, scale, t, clips)
+                    draw_tri(mut fb, fb_w, fb_h, scale, dmg, t, clips)
                 }
             }
         }
         if (i_mask[wi] & bit) != 0u32 {
             for im in images {
                 if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && image_band(im) == band {
-                    draw_image(mut fb, fb_w, fb_h, scale, im, clips, uploaded_images)
+                    draw_image(mut fb, fb_w, fb_h, scale, dmg, im, clips, uploaded_images)
                 }
             }
         }
@@ -1830,14 +2583,14 @@ priv fn render_layer(
             for s in strokes {
                 let m = std.simd.u32x4.to_array(s.meta)
                 if ((m[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && stroke_band(s) == band {
-                    draw_stroke(mut fb, fb_w, fb_h, scale, s, clips)
+                    draw_stroke(mut fb, fb_w, fb_h, scale, dmg, s, clips)
                 }
             }
         }
         if (r_mask[wi] & bit) != 0u32 {
             for tr in runs {
                 if ((tr.align & 128u8) != 0u8) == overlay && run_band(tr) == band {
-                    draw_text_run(mut fb, fb_w, fb_h, scale, tr, text_bytes, clips, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
+                    draw_text_run(mut fb, fb_w, fb_h, scale, dmg, tr, text_bytes, clips, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
                 }
             }
         }
@@ -1851,7 +2604,12 @@ priv fn has_opaque_fullscreen_base_quad(
     fb_w: i32,
     fb_h: i32,
     scale: f32,
+    dmg: DamageRect,
 ) -> bool {
+    let dx0 = dmg.x
+    let dy0 = dmg.y
+    let dx1 = dmg.x + dmg.w
+    let dy1 = dmg.y + dmg.h
     for q in quads {
         if (q.flags & ui.engine.QUAD_OVERLAY) != 0u32 { continue }
         if quad_band(q) != 0u32 { continue }
@@ -1865,7 +2623,7 @@ priv fn has_opaque_fullscreen_base_quad(
         let fill_lin = unpack_f16x4(q.fill)
         if ui.clamp01(fill_lin[3u64]) < 0.998 { return false }
         let rc = resolve_flagged_clip(q.flags, q.clip, clips, fb_w, fb_h, scale)
-        if !rc.valid || rc.has_radii || rc.px0 > 0 || rc.py0 > 0 || rc.px1 < fb_w || rc.py1 < fb_h {
+        if !rc.valid || rc.has_radii || rc.px0 > dx0 || rc.py0 > dy0 || rc.px1 < dx1 || rc.py1 < dy1 {
             return false
         }
         let rect = std.simd.f32x4.to_array(q.rect)
@@ -1873,9 +2631,51 @@ priv fn has_opaque_fullscreen_base_quad(
         let y0 = floor_px(rect[1u64] * scale + 0.5, 0, fb_h)
         let x1 = floor_px((rect[0u64] + rect[2u64]) * scale + 0.5, 0, fb_w)
         let y1 = floor_px((rect[1u64] + rect[3u64]) * scale + 0.5, 0, fb_h)
-        return x0 <= 0 && y0 <= 0 && x1 >= fb_w && y1 >= fb_h
+        return x0 <= dx0 && y0 <= dy0 && x1 >= dx1 && y1 >= dy1
     }
     false
+}
+
+/// Render only the pixel region inside `damage` into `fb` as tight BGRA8 (`WL_SHM_FORMAT_ARGB8888`).
+/// Pixels outside `damage` are preserved untouched (when `fb` already matches `width * height * 4`),
+/// producing bit-identical output inside `damage` to a full-frame `render_frame`.
+pub fn render_frame_damaged(
+    mut fb: Vec<u8>,
+    width: u32,
+    height: u32,
+    scale: f32,
+    damage: DamageRect,
+    quads: [ui.engine.QuadInst],
+    tris: [ui.engine.TriInst],
+    runs: [ui.engine.TextRun],
+    text_bytes: [u8],
+    strokes: [ui.engine.StrokeInst],
+    images: [ui.engine.ImageInst],
+    clips: [ui.engine.ClipRect],
+    uploaded_images: Map<u64, UploadedImage>,
+    fonts: font_raster.FaceSet,
+    mut glyph_cache: font_raster.GlyphCache,
+) {
+    if width == 0u32 || height == 0u32 { return }
+    let eff_scale = if std.f32.is_finite(scale) && scale > 0.1 { scale } else { 1.0 }
+    let need = width.to_u64() * height.to_u64() * 4u64
+    let fb_w = width.to_i32()
+    let fb_h = height.to_i32()
+    let eff_dmg = if fb.len() != need {
+        fb = Vec.filled(need, 0u8)
+        DamageRect.full(width, height)
+    } else {
+        damage.clamp(fb_w, fb_h)
+    }
+    if eff_dmg.is_empty() { return }
+    if !has_opaque_fullscreen_base_quad(quads, clips, fb_w, fb_h, eff_scale, eff_dmg) {
+        fill_solid_rect_fast(mut fb, fb_w, eff_dmg.x, eff_dmg.y, eff_dmg.x + eff_dmg.w, eff_dmg.y + eff_dmg.h, 0u8, 0u8, 0u8, 255u8)
+    }
+    prewarm_frame_text(runs, text_bytes, clips, fb_w, fb_h, eff_scale, eff_dmg, fonts, mut glyph_cache)
+    let glyphs_buf: Vec<font_raster.ShapedGlyph> = []
+    let ell_buf: Vec<font_raster.ShapedGlyph> = []
+    render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, false, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
+    render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, true, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
 }
 
 /// Render an entire `ui` frame into `fb` as tight BGRA8 (`[B, G, R, A]`, `WL_SHM_FORMAT_ARGB8888`).
@@ -1896,22 +2696,23 @@ pub fn render_frame(
     fonts: font_raster.FaceSet,
     mut glyph_cache: font_raster.GlyphCache,
 ) {
-    if width == 0u32 || height == 0u32 { return }
-    let eff_scale = if std.f32.is_finite(scale) && scale > 0.1 { scale } else { 1.0 }
-    let need = width.to_u64() * height.to_u64() * 4u64
-    let fb_w = width.to_i32()
-    let fb_h = height.to_i32()
-    if fb.len() != need {
-        fb = Vec.filled(need, 0u8)
-    }
-    if !has_opaque_fullscreen_base_quad(quads, clips, fb_w, fb_h, eff_scale) {
-        fill_bgra_span(mut fb.slice_mut(0u64, need), 0u8, 0u8, 0u8, 255u8)
-    }
-    prewarm_frame_text(runs, text_bytes, clips, fb_w, fb_h, eff_scale, fonts, mut glyph_cache)
-    let glyphs_buf: Vec<font_raster.ShapedGlyph> = Vec.with_capacity(64u64)
-    let ell_buf: Vec<font_raster.ShapedGlyph> = Vec.with_capacity(4u64)
-    render_layer(mut fb, fb_w, fb_h, eff_scale, false, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
-    render_layer(mut fb, fb_w, fb_h, eff_scale, true, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
+    render_frame_damaged(
+        mut fb,
+        width,
+        height,
+        scale,
+        DamageRect.full(width, height),
+        quads,
+        tris,
+        runs,
+        text_bytes,
+        strokes,
+        images,
+        clips,
+        uploaded_images,
+        fonts,
+        mut glyph_cache,
+    )
 }
 
 // --- Pure-Blood uncompressed PNG encoder for `WindowHost.screenshot` ---
@@ -1930,6 +2731,7 @@ priv fn write_u16_le(mut dst: [u8], at: u64, v: u16) {
     dst[at + 1u64] = (v >> 8u16).to_u8()
 }
 
+@overflow(wrap)
 priv fn swizzle_bgra_row_to_rgba(src: [u8], mut dst: [u8]) {
     let n = src.len
     let idx = std.simd.u8x16.from_array([
@@ -1937,14 +2739,18 @@ priv fn swizzle_bgra_row_to_rgba(src: [u8], mut dst: [u8]) {
         10u8, 9u8, 8u8, 11u8, 14u8, 13u8, 12u8, 15u8,
     ])
     let at: u64 = 0u64
-    while at + 32u64 <= n {
+    while at + 64u64 <= n {
         let v0 = std.simd.u8x16.load_slice(src, at)
         let v1 = std.simd.u8x16.load_slice(src, at + 16u64)
+        let v2 = std.simd.u8x16.load_slice(src, at + 32u64)
+        let v3 = std.simd.u8x16.load_slice(src, at + 48u64)
         std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v0, idx), mut dst, at)
         std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v1, idx), mut dst, at + 16u64)
-        at += 32u64
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v2, idx), mut dst, at + 32u64)
+        std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v3, idx), mut dst, at + 48u64)
+        at += 64u64
     }
-    if at + 16u64 <= n {
+    while at + 16u64 <= n {
         let v0 = std.simd.u8x16.load_slice(src, at)
         std.simd.u8x16.store_slice(std.simd.u8x16.swizzle(v0, idx), mut dst, at)
         at += 16u64
@@ -1959,6 +2765,8 @@ priv fn swizzle_bgra_row_to_rgba(src: [u8], mut dst: [u8]) {
 }
 
 /// Encode a BGRA8 framebuffer into a standard uncompressed RGBA8 PNG byte buffer.
+/// Swizzles rows directly into IDAT deflate blocks (zero extra row copy for in-block rows).
+@overflow(wrap)
 pub fn encode_bgra_png(bgra: [u8], width: u32, height: u32) -> Vec<u8> {
     if width == 0u32 || height == 0u32 { return [] }
     let stride = width.to_u64() * 4u64
@@ -2012,43 +2820,84 @@ pub fn encode_bgra_png(bgra: [u8], width: u32, height: u32) -> Vec<u8> {
     dst[41u64] = 0x78u8
     dst[42u64] = 0x01u8
 
-    let row_buf: Vec<u8> = Vec.filled(raw_row, 0u8)
+    let row_buf: Vec<u8> = []
     let adler: u32 = 1u32
+    let idat_crc: u32 = std.hash.crc32(dst[idat_tag_pos..43u64])
     let out_pos: u64 = 43u64
     let raw_rem: u64 = raw_total
     let blk_rem: u64 = 0u64
+    let blk_hdr_start: u64 = 43u64
+    let blk_data_start: u64 = 43u64
 
     for y in 0u64..height.to_u64() {
-        let rslice = row_buf.slice_mut(0u64, raw_row)
-        rslice[0u64] = 0u8
         let src_start = y * stride
-        swizzle_bgra_row_to_rgba(bgra[src_start..src_start + stride], mut rslice[1u64..raw_row])
-        adler = std.compress.deflate.adler32_from(adler, row_buf.view_of())
+        if blk_rem == 0u64 {
+            let blk = if raw_rem > 65535u64 { 65535u64 } else { raw_rem }
+            blk_hdr_start = out_pos
+            dst[out_pos] = if blk == raw_rem { 0x01u8 } else { 0x00u8 }
+            let blen = blk.to_u16()
+            write_u16_le(mut dst, out_pos + 1u64, blen)
+            write_u16_le(mut dst, out_pos + 3u64, blen ^ 0xFFFFu16)
+            out_pos += 5u64
+            blk_rem = blk
+            blk_data_start = out_pos
+        }
 
-        let row_pos: u64 = 0u64
-        while row_pos < raw_row {
+        if blk_rem >= raw_row {
+            // Fast path (~93% of rows): swizzle directly into the IDAT deflate block with zero row_buf copy!
+            dst[out_pos] = 0u8
+            swizzle_bgra_row_to_rgba(bgra[src_start..src_start + stride], mut dst[out_pos + 1u64..out_pos + raw_row])
+            out_pos += raw_row
+            blk_rem -= raw_row
+            raw_rem -= raw_row
             if blk_rem == 0u64 {
-                let blk = if raw_rem > 65535u64 { 65535u64 } else { raw_rem }
-                dst[out_pos] = if blk == raw_rem { 0x01u8 } else { 0x00u8 }
-                let blen = blk.to_u16()
-                write_u16_le(mut dst, out_pos + 1u64, blen)
-                write_u16_le(mut dst, out_pos + 3u64, blen ^ 0xFFFFu16)
-                out_pos += 5u64
-                blk_rem = blk
+                adler = std.compress.deflate.adler32_from(adler, dst[blk_data_start..out_pos])
+                idat_crc = std.hash.crc32_from(idat_crc, dst[blk_hdr_start..out_pos])
             }
-            let take = std.num.min(raw_row - row_pos, blk_rem)
-            let _ = std.slice.copy_bytes(mut dst[out_pos..out_pos + take], row_buf.view_of()[row_pos..row_pos + take])
-            out_pos += take
-            row_pos += take
-            blk_rem -= take
-            raw_rem -= take
+        } else {
+            // Row straddles a 65535-byte deflate block boundary: flush current block and split row cleanly.
+            if row_buf.is_empty() {
+                row_buf = Vec.filled(raw_row, 0u8)
+            }
+            let rslice = row_buf.slice_mut(0u64, raw_row)
+            rslice[0u64] = 0u8
+            swizzle_bgra_row_to_rgba(bgra[src_start..src_start + stride], mut rslice[1u64..raw_row])
+            let row_pos: u64 = 0u64
+            while row_pos < raw_row {
+                if blk_rem == 0u64 {
+                    let blk = if raw_rem > 65535u64 { 65535u64 } else { raw_rem }
+                    blk_hdr_start = out_pos
+                    dst[out_pos] = if blk == raw_rem { 0x01u8 } else { 0x00u8 }
+                    let blen = blk.to_u16()
+                    write_u16_le(mut dst, out_pos + 1u64, blen)
+                    write_u16_le(mut dst, out_pos + 3u64, blen ^ 0xFFFFu16)
+                    out_pos += 5u64
+                    blk_rem = blk
+                    blk_data_start = out_pos
+                }
+                let take = std.num.min(raw_row - row_pos, blk_rem)
+                let _ = std.slice.copy_bytes(mut dst[out_pos..out_pos + take], row_buf.view_of()[row_pos..row_pos + take])
+                out_pos += take
+                row_pos += take
+                blk_rem -= take
+                raw_rem -= take
+                if blk_rem == 0u64 {
+                    adler = std.compress.deflate.adler32_from(adler, dst[blk_data_start..out_pos])
+                    idat_crc = std.hash.crc32_from(idat_crc, dst[blk_hdr_start..out_pos])
+                }
+            }
         }
     }
+    if blk_rem > 0u64 {
+        adler = std.compress.deflate.adler32_from(adler, dst[blk_data_start..out_pos])
+        idat_crc = std.hash.crc32_from(idat_crc, dst[blk_hdr_start..out_pos])
+    }
 
-    // Zlib Adler-32 trailer + IDAT CRC-32
+    // Zlib Adler-32 trailer + IDAT CRC-32 (computed incrementally while each 65KB block is L2-hot!)
     write_u32_be(mut dst, out_pos, adler)
+    idat_crc = std.hash.crc32_from(idat_crc, dst[out_pos..out_pos + 4u64])
     out_pos += 4u64
-    write_u32_be(mut dst, out_pos, std.hash.crc32(dst[idat_tag_pos..out_pos]))
+    write_u32_be(mut dst, out_pos, idat_crc)
     out_pos += 4u64
 
     // IEND chunk (12 bytes)

@@ -48,6 +48,29 @@ uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, ui
     return 0uLL;
 }
 
+uint64_t wlshm_present_damaged(
+    uint64_t handle,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    int32_t dx,
+    int32_t dy,
+    int32_t dw,
+    int32_t dh
+) {
+    (void)handle;
+    (void)bgra;
+    (void)bgra_len;
+    (void)width;
+    (void)height;
+    (void)dx;
+    (void)dy;
+    (void)dw;
+    (void)dh;
+    return 0uLL;
+}
+
 uint64_t wlshm_poll(uint64_t handle, uint64_t wait_ms, void *ev_buf, size_t ev_cap) {
     (void)handle;
     (void)wait_ms;

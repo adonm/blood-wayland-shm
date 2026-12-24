@@ -410,6 +410,21 @@ test "compositor: encode_bgra_png emits valid PNG signature and chunks" {
     assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
     assert png[4u64] == 13u8 && png[5u64] == 10u8 && png[6u64] == 26u8 && png[7u64] == 10u8
     assert png[12u64] == 73u8 && png[13u64] == 72u8 && png[14u64] == 68u8 && png[15u64] == 82u8
+
+    // Multi-block PNG (> 65535 raw bytes): verify incremental IDAT CRC-32 matches whole-chunk CRC-32
+    let big: Vec<u8> = Vec.filled(200u64 * 100u64 * 4u64, 0xABu8)
+    let big_png = encode_bgra_png(big.view_of(), 200u32, 100u32)
+    let idat_len = (big_png[33u64].to_u32() << 24u32)
+        | (big_png[34u64].to_u32() << 16u32)
+        | (big_png[35u64].to_u32() << 8u32)
+        | big_png[36u64].to_u32()
+    let crc_pos = 41u64 + idat_len.to_u64()
+    let got_crc = (big_png[crc_pos].to_u32() << 24u32)
+        | (big_png[crc_pos + 1u64].to_u32() << 16u32)
+        | (big_png[crc_pos + 2u64].to_u32() << 8u32)
+        | big_png[crc_pos + 3u64].to_u32()
+    let want_crc = std.hash.crc32(big_png.view_of()[37u64..crc_pos])
+    assert got_crc == want_crc
 }
 
 test "wayland_host: headless WindowHost layer lifecycle, font metrics, field offsets, present, and read_pixels" {
@@ -854,5 +869,200 @@ test "compositor: hot-cache repeated frame rasterization hits 100% shape+glyph c
         let png_us = (tp1 - tp0) / 1000u64
         assert t1 >= t0 && t2 >= t1 && tc1 >= tc0 && th1 >= th0 && tp1 >= tp0
         assert load_us < 60_000_000u64 && ft_us < 60_000_000u64 && cold_us < 60_000_000u64 && hot_avg_us < 60_000_000u64 && png_us < 60_000_000u64
+    }
+}
+
+/// Brute-force per-pixel SDF reference for rounded bordered QUAD_RECT (no fast-core or 1D edge skipping).
+priv fn render_rounded_rect_reference(
+    mut fb: Vec<u8>,
+    fb_w: i32,
+    fb_h: i32,
+    scale: f32,
+    q: ui.engine.QuadInst,
+) {
+    let rect = std.simd.f32x4.to_array(q.rect)
+    let rx = rect[0u64]
+    let ry = rect[1u64]
+    let rw = rect[2u64]
+    let rh = rect[3u64]
+    let fill_lin = unpack_f16x4(q.fill)
+    let sec_lin = unpack_f16x4(q.second_ink)
+    let r4 = unpack_f16x4(q.radii)
+    let b4 = unpack_f16x4(q.border)
+    let bw = max_f32(b4[0u64], 0.0)
+    let has_border = bw > 0.01 && sec_lin[3u64] > 0.001
+    let squircle = (q.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
+    let aa = 0.5 / max_f32(scale, 1.0)
+    let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
+    let inv_2aa = 0.5 / max_f32(aa, 1.0e-5)
+    let fill_srgb = lin_premul_to_srgb_u8(fill_lin[0u64], fill_lin[1u64], fill_lin[2u64], fill_lin[3u64])
+    let brd_srgb = lin_premul_to_srgb_u8(sec_lin[0u64], sec_lin[1u64], sec_lin[2u64], sec_lin[3u64])
+    let hx = rw * 0.5
+    let hy = rh * 0.5
+    let cx = rx + hx
+    let cy = ry + hy
+    let stride = fb_w.to_u64() * 4u64
+    let px0 = floor_px((rx - 1.5) * scale, 0, fb_w)
+    let py0 = floor_px((ry - 1.5) * scale, 0, fb_h)
+    let px1 = ceil_px((rx + rw + 1.5) * scale, 0, fb_w)
+    let py1 = ceil_px((ry + rh + 1.5) * scale, 0, fb_h)
+
+    let py = py0
+    while py < py1 {
+        let pt_y = (py.to_f32() + 0.5) * inv_scale
+        let rel_y = pt_y - cy
+        let row = py.to_u64() * stride
+        let px = px0
+        while px < px1 {
+            let pt_x = (px.to_f32() + 0.5) * inv_scale
+            let rel_x = pt_x - cx
+            let rad = corner_radius_at(rel_x, rel_y, r4[0u64], r4[1u64], r4[2u64], r4[3u64])
+            let d = sdf_rrect(rel_x, rel_y, hx, hy, rad, squircle)
+            let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
+            if fill_cov > 0.0005 {
+                let idx = row + px.to_u64() * 4u64
+                if has_border {
+                    let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
+                    let ring_cov = ui.clamp01(fill_cov - inner_cov)
+                    let body_cov = max_f32(fill_cov - ring_cov, 0.0)
+                    if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 {
+                        blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], body_cov))
+                    }
+                    if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 {
+                        blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], scale_u8_cov(brd_srgb[3u64], ring_cov))
+                    }
+                } else if fill_srgb[3u64] > 0u8 {
+                    blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], fill_cov))
+                }
+            }
+            px += 1
+        }
+        py += 1
+    }
+}
+
+test "compositor: rounded-rect fast-core and 1D straight-edge paths match brute-force SDF bit-for-bit" {
+    let w: u32 = 160u32
+    let h: u32 = 120u32
+    let need = w.to_u64() * h.to_u64() * 4u64
+    let no_clip = ui.Rect.zero()
+    let no_clips: [ui.engine.ClipRect; 0] = []
+    let full_dmg = DamageRect.full(w, h)
+
+    // Test cases: opaque bordered, semi-transparent bordered, borderless, HiDPI 2x, asymmetric radii
+    let cases: Vec<(f32, ui.engine.QuadInst)> = [
+        (1.0, ui.engine.quad(
+            ui.Rect.new(12.0, 14.0, 110.0, 64.0), no_clip, ui.engine.QUAD_RECT, 0u32,
+            10.0, 2.0, ui.Color.srgb(42u8, 128u8, 224u8, 1.0), ui.Color.srgb(240u8, 244u8, 250u8, 1.0),
+            0.0, 0.0, 0.0, 1.0,
+        )),
+        (1.0, ui.engine.quad(
+            ui.Rect.new(18.5, 16.5, 96.0, 58.0), no_clip, ui.engine.QUAD_RECT, 0u32,
+            14.0, 1.5, ui.Color.srgb(220u8, 80u8, 40u8, 0.55), ui.Color.srgb(255u8, 220u8, 80u8, 0.8),
+            0.0, 0.0, 0.0, 1.0,
+        )),
+        (1.0, ui.engine.quad(
+            ui.Rect.new(10.0, 10.0, 120.0, 70.0), no_clip, ui.engine.QUAD_RECT, 0u32,
+            12.0, 0.0, ui.Color.srgb(60u8, 180u8, 120u8, 0.72), ui.Color.clear(),
+            0.0, 0.0, 0.0, 1.0,
+        )),
+        (2.0, ui.engine.quad(
+            ui.Rect.new(6.0, 5.0, 62.0, 44.0), no_clip, ui.engine.QUAD_RECT, 0u32,
+            8.0, 1.0, ui.Color.srgb(90u8, 50u8, 190u8, 0.85), ui.Color.srgb(200u8, 210u8, 255u8, 1.0),
+            0.0, 0.0, 0.0, 1.0,
+        )),
+    ]
+
+    for entry in cases {
+        let sc = entry.0
+        let q = entry.1
+        let fb_fast: Vec<u8> = Vec.filled(need, 0u8)
+        let fb_ref: Vec<u8> = Vec.filled(need, 0u8)
+        // Paint non-uniform background so alpha blending is exercised across every channel
+        fill_solid_rect_fast(mut fb_fast, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), 32u8, 48u8, 64u8, 255u8)
+        fill_solid_rect_fast(mut fb_ref, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), 32u8, 48u8, 64u8, 255u8)
+
+        draw_quad(mut fb_fast, w.to_i32(), h.to_i32(), sc, full_dmg, q, no_clips)
+        render_rounded_rect_reference(mut fb_ref, w.to_i32(), h.to_i32(), sc, q)
+
+        assert fb_fast == fb_ref
+    }
+}
+
+test "compositor: FrameDamageTracker computes tight dirty-rect bounds and render_frame_damaged matches full render" {
+    let w: u32 = 320u32
+    let h: u32 = 200u32
+    let no_clip = ui.Rect.zero()
+    let bg = ui.Color.srgb(16u8, 20u8, 28u8, 1.0)
+    let card_a = ui.Color.srgb(40u8, 50u8, 70u8, 1.0)
+    let card_hover = ui.Color.srgb(70u8, 120u8, 210u8, 1.0)
+    let brd = ui.Color.srgb(90u8, 100u8, 120u8, 1.0)
+    let caret_col = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+
+    let quads: Vec<ui.engine.QuadInst> = [
+        ui.engine.quad(ui.Rect.new(0.0, 0.0, 320.0, 200.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bg, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0),
+        ui.engine.quad(ui.Rect.new(16.0, 20.0, 100.0, 60.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
+        ui.engine.quad(ui.Rect.new(180.0, 110.0, 110.0, 65.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
+    ]
+    let text_bytes = std.bytes.of_str("Hello Caret")
+    let runs: Vec<ui.engine.TextRun> = [
+        ui.engine.text_run(ui.Rect.new(24.0, 36.0, 84.0, 22.0), no_clip, 0u32, 5u32, 14.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 240u8, 255u8),
+        ui.engine.text_run(ui.Rect.new(190.0, 128.0, 90.0, 22.0), no_clip, 6u32, 5u32, 14.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 240u8, 255u8),
+    ]
+    let no_tris: [ui.engine.TriInst; 0] = []
+    let no_strokes: [ui.engine.StrokeInst; 0] = []
+    let no_imgs: [ui.engine.ImageInst; 0] = []
+    let no_clips: [ui.engine.ClipRect; 0] = []
+    let uploaded: Map<u64, UploadedImage> = Map.new()
+    let fonts = font_raster.FaceSet.new()
+    let cache = font_raster.GlyphCache.new()
+    let tracker = FrameDamageTracker.new()
+
+    // 1. Initial frame -> full viewport damage
+    let dmg_init = tracker.diff_and_update(w, h, 1.0, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    assert dmg_init == DamageRect.full(w, h)
+
+    let fb_inc: Vec<u8> = []
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_init, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+
+    // 2. Identical frame -> empty damage!
+    let dmg_idle = tracker.diff_and_update(w, h, 1.0, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    assert dmg_idle.is_empty()
+
+    // 3. Hover state change on card #2 only -> tight damage box around (180..290, 110..175)
+    let quads_hover = quads.clone()
+    quads_hover[2u64] = ui.engine.quad(ui.Rect.new(180.0, 110.0, 110.0, 65.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_hover, brd, 0.0, 0.0, 0.0, 1.0)
+    let dmg_hover = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    assert !dmg_hover.is_empty()
+    assert dmg_hover.x >= 175 && dmg_hover.y >= 105
+    assert dmg_hover.w <= 120 && dmg_hover.h <= 75
+
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_hover, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    let fb_full_hover: Vec<u8> = []
+    render_frame(mut fb_full_hover, w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    assert fb_inc == fb_full_hover
+
+    // 4. Caret appears (extra 2x16 quad at (70, 38)) -> tiny damage rect around caret only!
+    let quads_caret = quads_hover.clone()
+    quads_caret.push(ui.engine.quad(ui.Rect.new(70.0, 38.0, 2.0, 16.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, caret_col, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
+    let dmg_caret = tracker.diff_and_update(w, h, 1.0, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    assert !dmg_caret.is_empty()
+    assert dmg_caret.x >= 65 && dmg_caret.y >= 34 && dmg_caret.w <= 12 && dmg_caret.h <= 26
+
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_caret, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    let fb_full_caret: Vec<u8> = []
+    render_frame(mut fb_full_caret, w, h, 1.0, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    assert fb_inc == fb_full_caret
+
+    // 5. Caret disappears -> same tiny damage rect restores background cleanly!
+    let dmg_caret_off = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    assert dmg_caret_off == dmg_caret
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_caret_off, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    assert fb_inc == fb_full_hover
+
+    // 6. C FFI null-handle safety for wlshm_present_damaged
+    provide { WaylandShm } {
+        let empty_b: [u8; 0] = []
+        assert WaylandShm.present_damaged(0u64, empty_b, 0u32, 0u32, 0, 0, 0, 0) == 0u64
     }
 }
