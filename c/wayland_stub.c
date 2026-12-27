@@ -71,6 +71,27 @@ uint64_t wlshm_present_damaged(
     return 0uLL;
 }
 
+uint64_t wlshm_present_damaged_multi(
+    uint64_t handle,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    const int32_t *rects,
+    size_t rects_len,
+    size_t rect_count
+) {
+    (void)handle;
+    (void)bgra;
+    (void)bgra_len;
+    (void)width;
+    (void)height;
+    (void)rects;
+    (void)rects_len;
+    (void)rect_count;
+    return 0uLL;
+}
+
 uint64_t wlshm_poll(uint64_t handle, uint64_t wait_ms, void *ev_buf, size_t ev_cap) {
     (void)handle;
     (void)wait_ms;
@@ -147,6 +168,27 @@ uint64_t wlshm_get_output_metrics(uint64_t handle, float *out_vals, size_t out_c
     (void)handle;
     (void)out_vals;
     (void)out_cap;
+    return 0uLL;
+}
+
+uint64_t wlshm_get_output_scale(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t wlshm_set_buffer_scale(uint64_t handle, int32_t scale) {
+    (void)handle;
+    (void)scale;
+    return 0uLL;
+}
+
+uint64_t wlshm_get_buffer_scale(uint64_t handle) {
+    (void)handle;
+    return 0uLL;
+}
+
+uint64_t wlshm_frame_ready(uint64_t handle) {
+    (void)handle;
     return 0uLL;
 }
 
