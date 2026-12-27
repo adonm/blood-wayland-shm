@@ -2301,22 +2301,10 @@ priv fn draw_glyph_slice(
     mut glyph_cache: font_raster.GlyphCache,
 ) {
     let base_y_px = clamp_i32_range(std.f32.round(base_y * scale), -100000, 100000)
-    let clamped_sz = if size_px < 1.0 { 1.0 } else if size_px > 1024.0 { 1024.0 } else { size_px }
-    let size_q4_shifted = ((clamped_sz * 4.0 + 0.5).to_u64() & 0xFFFFu64) << 40u64
     let pen = start_x
     for i in start_ix..end_ix {
         let g = glyphs[i]
-        let glyph_bits = if g.gid != 0u16 {
-            g.gid.to_u64()
-        } else {
-            (1u64 << 39u64) | (g.codepoint.to_u64() & 0x1F_FFFFu64)
-        }
-        let key = (g.face_slot.to_u64() << 56u64) | size_q4_shifted | glyph_bits
-        if glyph_cache.get_raster_view(key) is .Some(rg) {
-            emit_glyph_or_fallback(mut fb, fb_w, scale, rc, g, rg, pen, base_y, base_y_px, size_px, rgba)
-            glyph_cache.hits += 1u64
-        } else {
-            let rg = glyph_cache.rasterize(fonts, g.face_slot, g.gid, g.codepoint, size_px)
+        if glyph_cache.rasterize_view(fonts, g.face_slot, g.gid, g.codepoint, size_px) is .Some(rg) {
             emit_glyph_or_fallback(mut fb, fb_w, scale, rc, g, rg, pen, base_y, base_y_px, size_px, rgba)
         }
         pen += g.x_advance

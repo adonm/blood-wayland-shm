@@ -6,7 +6,7 @@ Package {
     deps: [
         Dep {
             name: "font_raster"
-            source: .Git { url: "https://github.com/adonm/blood-font-raster.git", tag: "v0.2.1" }
+            source: .Git { url: "https://github.com/adonm/blood-font-raster.git", rev: "63c9e3f178a7e896459ea5a5b7bef2318ad24568" }
         }
         Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
     ]
