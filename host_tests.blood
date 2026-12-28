@@ -648,6 +648,15 @@ test "wayland_window: ui.Scene step_with and present via WaylandWindow Backend" 
         assert abs_diff_u8(p[2u64], 24u8) <= 2u8
         assert p[3u64] == 255u8
 
+        // HiDPI scale=2 renders a 2x physical framebuffer while preserving logical layout size.
+        assert win.apply_buffer_scale(2)
+        let us_hi = win.present(scene)
+        assert us_hi > 0u64
+        assert win.fb.len() == 400u64 * 200u64 * 4u64
+        assert win.apply_buffer_scale(1)
+        let _ = win.present(scene)
+        assert win.fb.len() == 200u64 * 100u64 * 4u64
+
         // Screenshot PNG write + read-back verification
         let tmp = std.r#test.TempDir.with_prefix("wayland-shm-shot")?
         let shot_path = std.path.join(tmp.path(), "frame.png")
