@@ -98,7 +98,6 @@ static inline double wlshm_fixed_to_double(wl_fixed_t f) {
 #define WLSHM_WL_SURFACE_COMMIT               6u
 #define WLSHM_WL_SURFACE_SET_BUFFER_SCALE     8u
 #define WLSHM_WL_SURFACE_DAMAGE_BUFFER        9u
-#define WLSHM_WL_CALLBACK_DESTROY             0u
 #define WLSHM_WL_SEAT_GET_POINTER             0u
 #define WLSHM_WL_SEAT_GET_KEYBOARD            1u
 #define WLSHM_WL_SEAT_RELEASE                 3u
@@ -910,13 +909,7 @@ static struct wl_callback *wl_surf_frame(struct wl_surface *surf) {
 
 static void wl_callback_destroy(struct wl_callback *cb) {
     if (!cb) return;
-    g_wl.proxy_marshal_flags(
-        (struct wl_proxy *)cb,
-        WLSHM_WL_CALLBACK_DESTROY,
-        NULL,
-        1u,
-        WLSHM_WL_MARSHAL_FLAG_DESTROY
-    );
+    g_wl.proxy_destroy((struct wl_proxy *)cb);
 }
 
 static void wl_surf_commit(struct wl_surface *surf) {

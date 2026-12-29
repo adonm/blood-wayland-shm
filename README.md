@@ -16,7 +16,7 @@ Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Bac
 
 ## Installation
 
-Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.25`):
+Add `ui` and `wayland_shm` to your Blood package (targets Blood `v0.0.26`):
 
 ```sh
 blood pkg add --allow-ffi --allow-callback blood_ui_live_relayout_cb ui

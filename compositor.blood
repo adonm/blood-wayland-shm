@@ -2350,7 +2350,7 @@ priv fn prewarm_frame_text(
         if !(rw > 1.0 && rh > 1.0) { continue }
 
         if tr.face != last_face || tr.size_milli != last_size_milli {
-            let raw_pt = tr.size_milli.to_f32() / 16.0
+            let raw_pt = tr.size_milli.to_f32() / 64.0
             cached_size_pt = if raw_pt < 6.0 { 6.0 } else { raw_pt }
             cached_bucket = font_raster.GlyphCache.shaped_bucket_key(fonts, tr.face, cached_size_pt)
             let m = fonts.metrics(tr.face, cached_size_pt)
@@ -2522,7 +2522,7 @@ priv fn draw_text_run(
     let box_x = rx + sx
     let box_y = ry + sy
 
-    let raw_pt = tr.size_milli.to_f32() / 16.0
+    let raw_pt = tr.size_milli.to_f32() / 64.0
     let size_pt = if raw_pt < 6.0 { 6.0 } else { raw_pt }
     let size_px = size_pt * scale
     let m = fonts.metrics(tr.face, size_pt)
