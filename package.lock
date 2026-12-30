@@ -36,9 +36,9 @@ Lock {
     LockedDep {
       name: "font_raster"
       url: "https://github.com/adonm/blood-font-raster.git"
-      version: "0.2.4"
-      commit: "cc258b03a3b23b23f3a980ac488ffd348a222f0d"
-      hash: "blake3:585e6ec389bb140418a448005f08d80f82e817f6c28057366946eae25a1a3b4e"
+      version: "0.2.5"
+      commit: "f5be1b8120bd91258869596a93e43674a52b1d7b"
+      hash: "blake3:00871d66563bf9fc857db32cfd5e9bc38ff87007b166b3a71516399e34cfbb97"
       deps: ["shape", "woff"]
     }
     LockedDep {
