@@ -1,5 +1,7 @@
 # blood-wayland-shm (`wayland_shm`)
 
+[![BloodPkg](https://bloodpkg.org/badge/adonm/blood-wayland-shm.svg)](https://bloodpkg.org/pkg/adonm/blood-wayland-shm/)
+
 Header-free `dlopen` C23 Wayland `wl_shm` + CSD `ui.WindowHost` / `ui.engine.Backend` implementation, dirty-rect SIMD BGRA8 software compositor (1,100+ FPS full frame / 15,000+ FPS hover dirty-rect), and 0.71 ms direct-to-IDAT SIMD PNG encoder for [Blood](https://github.com/anomalyco/blood) `ui` on immutable Linux desktops (Bluefin, Silverblue, Bazzite, SteamOS) — zero `-dev` C headers required.
 
 > **Upstream bridge:** `wayland_shm` bridges native Linux desktop presentation and software compositing until [`anomalyco/blood#2277`](https://github.com/anomalyco/blood/issues/2277) and [`anomalyco/blood#1901`](https://github.com/anomalyco/blood/issues/1901) land in `pkg/ui`.
