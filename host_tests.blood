@@ -5,79 +5,50 @@ priv fn px_bgra(fb: Vec<u8>, w: u32, x: u32, y: u32) -> [u8; 4] {
     [fb[idx], fb[idx + 1u64], fb[idx + 2u64], fb[idx + 3u64]]
 }
 
-priv fn abs_diff_u8(a: u8, b: u8) -> u8 {
-    if a >= b { a - b } else { b - a }
+priv fn abs_diff_u8(a: u8, b: u8) -> u8 { if a >= b { a - b } else { b - a } }
+
+priv fn assert_px_near(fb: Vec<u8>, w: u32, x: u32, y: u32, r: u8, g: u8, b: u8, tol: u8) {
+    let p = px_bgra(fb, w, x, y)
+    assert abs_diff_u8(p[0u64], b) <= tol && abs_diff_u8(p[1u64], g) <= tol && abs_diff_u8(p[2u64], r) <= tol && p[3u64] == 255u8
+}
+
+priv fn rect_quad(x: f32, y: f32, w: f32, h: f32, flags: u32, rad: f32, bw: f32, fill: ui.Color, brd: ui.Color) -> ui.engine.QuadInst {
+    ui.engine.quad(ui.Rect.new(x, y, w, h), ui.Rect.zero(), ui.engine.QUAD_RECT, flags, rad, bw, fill, brd, 0.0, 0.0, 0.0, 1.0)
+}
+
+priv fn render_quads_runs(
+    mut fb: Vec<u8>, w: u32, h: u32, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text_bytes: [u8],
+    fonts: font_raster.FaceSet, mut cache: font_raster.GlyphCache,
+) {
+    let empty_t: [ui.engine.TriInst; 0] = []
+    let empty_s: [ui.engine.StrokeInst; 0] = []
+    let empty_i: [ui.engine.ImageInst; 0] = []
+    let empty_c: [ui.engine.ClipRect; 0] = []
+    let uploaded: Map<u64, UploadedImage> = Map.new()
+    render_frame(mut fb, w, h, 1.0, quads, empty_t, runs, text_bytes, empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
 }
 
 @overflow(wrap)
-priv fn blend_glyph_row_scalar_ref(
-    mut dst: [u8],
-    alpha_row: [u8],
-    fg_r: u8,
-    fg_g: u8,
-    fg_b: u8,
-    base_a: u32,
-) {
+priv fn blend_glyph_row_scalar_ref(mut dst: [u8], alpha_row: [u8], fg_r: u8, fg_g: u8, fg_b: u8, base_a: u32) {
     let n = std.num.min(dst.len / 4u64, alpha_row.len)
-    let fg_r32 = fg_r.to_u32()
-    let fg_g32 = fg_g.to_u32()
-    let fg_b32 = fg_b.to_u32()
-    let opaque_fg = base_a == 255u32
-    let col: u64 = 0u64
-    let di: u64 = 0u64
-    if opaque_fg {
-        while col < n {
-            let cov_u8 = alpha_row[col]
-            if cov_u8 == 255u8 {
-                dst[di] = fg_b
-                dst[di + 1u64] = fg_g
-                dst[di + 2u64] = fg_r
-                dst[di + 3u64] = 255u8
-            } else if cov_u8 > 0u8 {
-                let sa = cov_u8.to_u32()
-                let inv = 255u32 - sa
-                let db = dst[di].to_u32()
-                let dg = dst[di + 1u64].to_u32()
-                let dr = dst[di + 2u64].to_u32()
-                let da = dst[di + 3u64]
-                dst[di] = div255_round(fg_b32 * sa + db * inv).to_u8()
-                dst[di + 1u64] = div255_round(fg_g32 * sa + dg * inv).to_u8()
-                dst[di + 2u64] = div255_round(fg_r32 * sa + dr * inv).to_u8()
-                if da != 255u8 {
-                    let out_a = sa + div255_round(da.to_u32() * inv)
-                    dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
-                }
+    for col in 0u64..n {
+        let cov_u8 = alpha_row[col]
+        if cov_u8 == 0u8 { continue }
+        let sa = if base_a == 255u32 { cov_u8.to_u32() } else { div255_round(cov_u8.to_u32() * base_a) }
+        if sa == 0u32 { continue }
+        let di = col * 4u64
+        if sa == 255u32 {
+            dst[di] = fg_b; dst[di + 1u64] = fg_g; dst[di + 2u64] = fg_r; dst[di + 3u64] = 255u8
+        } else {
+            let inv = 255u32 - sa
+            dst[di] = div255_round(fg_b.to_u32() * sa + dst[di].to_u32() * inv).to_u8()
+            dst[di + 1u64] = div255_round(fg_g.to_u32() * sa + dst[di + 1u64].to_u32() * inv).to_u8()
+            dst[di + 2u64] = div255_round(fg_r.to_u32() * sa + dst[di + 2u64].to_u32() * inv).to_u8()
+            let da = dst[di + 3u64]
+            if da != 255u8 {
+                let out_a = sa + div255_round(da.to_u32() * inv)
+                dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
             }
-            col += 1u64
-            di += 4u64
-        }
-    } else {
-        while col < n {
-            let cov_u8 = alpha_row[col]
-            if cov_u8 > 0u8 {
-                let sa = div255_round(cov_u8.to_u32() * base_a)
-                if sa == 255u32 {
-                    dst[di] = fg_b
-                    dst[di + 1u64] = fg_g
-                    dst[di + 2u64] = fg_r
-                    dst[di + 3u64] = 255u8
-                } else if sa > 0u32 {
-                    let inv = 255u32 - sa
-                    let db = dst[di].to_u32()
-                    let dg = dst[di + 1u64].to_u32()
-                    let dr = dst[di + 2u64].to_u32()
-                    let da = dst[di + 3u64]
-                    dst[di] = div255_round(fg_b32 * sa + db * inv).to_u8()
-                    dst[di + 1u64] = div255_round(fg_g32 * sa + dg * inv).to_u8()
-                    dst[di + 2u64] = div255_round(fg_r32 * sa + dr * inv).to_u8()
-                    if da != 255u8 {
-                        let out_a = sa + div255_round(da.to_u32() * inv)
-                        dst[di + 3u64] = if out_a > 255u32 { 255u8 } else { out_a.to_u8() }
-                    }
-                }
-            }
-            col += 1u64
-            di += 4u64
         }
     }
 }
@@ -85,9 +56,7 @@ priv fn blend_glyph_row_scalar_ref(
 priv fn point_in_damage_set(s: DamageSet, x: i32, y: i32) -> bool {
     for i in 0u64..s.count.to_u64() {
         let r = s.rects[i]
-        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h {
-            return true
-        }
+        if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return true }
     }
     false
 }
@@ -95,21 +64,12 @@ priv fn point_in_damage_set(s: DamageSet, x: i32, y: i32) -> bool {
 test "compositor: lin_premul_to_srgb_u8 roundtrips sRGB colors accurately" {
     let c1 = ui.Color.srgb(220u8, 80u8, 40u8, 1.0)
     let out1 = lin_premul_to_srgb_u8(c1.r, c1.g, c1.b, c1.a)
-    assert abs_diff_u8(out1[0u64], 220u8) <= 1u8
-    assert abs_diff_u8(out1[1u64], 80u8) <= 1u8
-    assert abs_diff_u8(out1[2u64], 40u8) <= 1u8
-    assert out1[3u64] == 255u8
+    assert abs_diff_u8(out1[0u64], 220u8) <= 1u8 && abs_diff_u8(out1[1u64], 80u8) <= 1u8 && abs_diff_u8(out1[2u64], 40u8) <= 1u8 && out1[3u64] == 255u8
 
-    // Premultiplied half-alpha white should un-premultiply back to white at alpha ~128.
     let half_w = lin_premul_to_srgb_u8(0.5, 0.5, 0.5, 0.5)
-    assert half_w[0u64] == 255u8
-    assert half_w[1u64] == 255u8
-    assert half_w[2u64] == 255u8
-    assert abs_diff_u8(half_w[3u64], 128u8) <= 1u8
+    assert half_w[0u64] == 255u8 && half_w[1u64] == 255u8 && half_w[2u64] == 255u8 && abs_diff_u8(half_w[3u64], 128u8) <= 1u8
 
-    // Transparent returns zero.
-    let zero = lin_premul_to_srgb_u8(0.0, 0.0, 0.0, 0.0)
-    assert zero == [0u8, 0u8, 0u8, 0u8]
+    assert lin_premul_to_srgb_u8(0.0, 0.0, 0.0, 0.0) == [0u8, 0u8, 0u8, 0u8]
 }
 
 test "compositor: renders quad, rounded bordered button, tri, stroke, image, clip, overlay, and text" {
@@ -119,224 +79,61 @@ test "compositor: renders quad, rounded bordered button, tri, stroke, image, cli
     let fonts = font_raster.FaceSet.new()
     let cache = font_raster.GlyphCache.new()
     let no_clip = ui.Rect.zero()
+    let clear = ui.Color.clear()
 
-    let bg_col = ui.Color.srgb(16u8, 32u8, 48u8, 1.0)
-    let btn_fill = ui.Color.srgb(40u8, 120u8, 220u8, 1.0)
-    let btn_border = ui.Color.srgb(240u8, 240u8, 240u8, 1.0)
-    let clip_fill = ui.Color.srgb(200u8, 40u8, 40u8, 1.0)
-    let ov_fill = ui.Color.srgb(250u8, 200u8, 20u8, 1.0)
-    let tri_col = ui.Color.srgb(40u8, 200u8, 80u8, 1.0)
-    let stroke_col = ui.Color.srgb(255u8, 60u8, 200u8, 1.0)
-
-    // Clips table: slot 0 is a 20x20 clip rect at (160, 10).
-    let clips: Vec<ui.engine.ClipRect> = [
-        ui.engine.clip_rect(ui.Rect.new(160.0, 10.0, 20.0, 20.0)),
-    ]
-
-    // Submit overlay quad FIRST to verify overlay layering paints it AFTER base quads.
+    let clips: Vec<ui.engine.ClipRect> = [ui.engine.clip_rect(ui.Rect.new(160.0, 10.0, 20.0, 20.0))]
     let quads: Vec<ui.engine.QuadInst> = [
-        ui.engine.quad(
-            ui.Rect.new(200.0, 120.0, 20.0, 20.0),
-            no_clip,
-            ui.engine.QUAD_RECT,
-            ui.engine.QUAD_OVERLAY,
-            0.0,
-            0.0,
-            ov_fill,
-            ui.Color.clear(),
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ),
-        // Full-frame background
-        ui.engine.quad(
-            ui.Rect.new(0.0, 0.0, 240.0, 160.0),
-            no_clip,
-            ui.engine.QUAD_RECT,
-            0u32,
-            0.0,
-            0.0,
-            bg_col,
-            ui.Color.clear(),
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ),
-        // Rounded bordered button at (10, 10, 80, 40), radius 12, border 2
-        ui.engine.quad(
-            ui.Rect.new(10.0, 10.0, 80.0, 40.0),
-            no_clip,
-            ui.engine.QUAD_RECT,
-            0u32,
-            12.0,
-            2.0,
-            btn_fill,
-            btn_border,
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ),
-        // Clipped red quad at (150, 10, 40, 20) clipped to (160, 10, 20, 20) via clips[0]
-        ui.engine.quad(
-            ui.Rect.new(150.0, 10.0, 40.0, 20.0),
-            no_clip,
-            ui.engine.QUAD_RECT,
-            0u32,
-            0.0,
-            0.0,
-            clip_fill,
-            ui.Color.clear(),
-            0.0,
-            0.0,
-            0.0,
-            1.0,
-        ).with_clip_ix(0u32),
+        rect_quad(200.0, 120.0, 20.0, 20.0, ui.engine.QUAD_OVERLAY, 0.0, 0.0, ui.Color.srgb(250u8, 200u8, 20u8, 1.0), clear),
+        rect_quad(0.0, 0.0, 240.0, 160.0, 0u32, 0.0, 0.0, ui.Color.srgb(16u8, 32u8, 48u8, 1.0), clear),
+        rect_quad(10.0, 10.0, 80.0, 40.0, 0u32, 12.0, 2.0, ui.Color.srgb(40u8, 120u8, 220u8, 1.0), ui.Color.srgb(240u8, 240u8, 240u8, 1.0)),
+        rect_quad(150.0, 10.0, 40.0, 20.0, 0u32, 0.0, 0.0, ui.Color.srgb(200u8, 40u8, 40u8, 1.0), clear).with_clip_ix(0u32),
     ]
-
-    // Solid green triangle at (100, 10) -> (140, 10) -> (120, 50)
     let tris: Vec<ui.engine.TriInst> = [
-        ui.engine.tri_solid(100.0, 10.0, 140.0, 10.0, 120.0, 50.0, tri_col, 1.0, ui.engine.NO_CLIP, 0u32),
+        ui.engine.tri_solid(100.0, 10.0, 140.0, 10.0, 120.0, 50.0, ui.Color.srgb(40u8, 200u8, 80u8, 1.0), 1.0, ui.engine.NO_CLIP, 0u32),
     ]
-
-    // Thick horizontal magenta line stroke from (10, 70) to (90, 70), half_w = 3
     let strokes: Vec<ui.engine.StrokeInst> = [
-        ui.engine.stroke_inst(
-            10.0, 70.0, 50.0, 70.0, 90.0, 70.0,
-            3.0, 80.0, 0.0, 1.0, 0.0, 0.0,
-            0u32, ui.engine.STROKE_LINE, ui.CAP_ROUND, stroke_col, 1.0, ui.engine.NO_CLIP,
-        ),
+        ui.engine.stroke_inst(10.0, 70.0, 50.0, 70.0, 90.0, 70.0, 3.0, 80.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_LINE, ui.CAP_ROUND, ui.Color.srgb(255u8, 60u8, 200u8, 1.0), 1.0, ui.engine.NO_CLIP),
     ]
-
-    // Uploaded 2x2 RGBA8 texture (top-left red, top-right green, bottom-left blue, bottom-right white)
     let uploaded: Map<u64, UploadedImage> = Map.new()
     uploaded.insert(1u64, UploadedImage {
-        width: 2u32
-        height: 2u32
-        rgba: [
-            255u8, 0u8, 0u8, 255u8,
-            0u8, 255u8, 0u8, 255u8,
-            0u8, 0u8, 255u8, 255u8,
-            255u8, 255u8, 255u8, 255u8,
-        ]
+        width: 2u32, height: 2u32,
+        rgba: [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8],
     })
-    let images: Vec<ui.engine.ImageInst> = [
-        ui.engine.image_inst(
-            ui.Rect.new(100.0, 60.0, 40.0, 40.0),
-            no_clip,
-            ui.ImageId { raw: 1u32 },
-            0u32,
-            1.0,
-        ),
-    ]
-
-    // White text run "BLOOD" at (10, 100, 120, 28)
+    let images: Vec<ui.engine.ImageInst> = [ui.engine.image_inst(ui.Rect.new(100.0, 60.0, 40.0, 40.0), no_clip, ui.ImageId { raw: 1u32 }, 0u32, 1.0)]
     let text_bytes = std.bytes.of_str("BLOOD")
     let runs: Vec<ui.engine.TextRun> = [
-        ui.engine.text_run(
-            ui.Rect.new(10.0, 100.0, 120.0, 28.0),
-            no_clip,
-            0u32,
-            text_bytes.len().to_u32(),
-            16.0,
-            ui.FACE_REGULAR,
-            0u8,
-            255u8,
-            255u8,
-            255u8,
-            255u8,
-        ),
+        ui.engine.text_run(ui.Rect.new(10.0, 100.0, 120.0, 28.0), no_clip, 0u32, text_bytes.len().to_u32(), 16.0, ui.FACE_REGULAR, 0u8, 255u8, 255u8, 255u8, 255u8),
     ]
 
-    render_frame(
-        mut fb,
-        w,
-        h,
-        1.0,
-        quads.view_of(),
-        tris.view_of(),
-        runs.view_of(),
-        text_bytes.view_of(),
-        strokes.view_of(),
-        images.view_of(),
-        clips.view_of(),
-        uploaded,
-        fonts,
-        mut cache,
-    )
+    render_frame(mut fb, w, h, 1.0, quads.view_of(), tris.view_of(), runs.view_of(), text_bytes.view_of(), strokes.view_of(), images.view_of(), clips.view_of(), uploaded, fonts, mut cache)
+    assert fb.len() == w.to_u64() * h.to_u64() * 4u64
 
-    assert fb.len() == (w.to_u64() * h.to_u64() * 4u64)
-
-    // 1. Background pixel (2, 2) -> BGRA [48, 32, 16, 255]
-    let p_bg = px_bgra(fb, w, 2u32, 2u32)
-    assert abs_diff_u8(p_bg[0u64], 48u8) <= 2u8
-    assert abs_diff_u8(p_bg[1u64], 32u8) <= 2u8
-    assert abs_diff_u8(p_bg[2u64], 16u8) <= 2u8
-    assert p_bg[3u64] == 255u8
-
-    // 2. Rounded button: outer corner (10, 10) is clipped by radius 12 -> still background!
-    let p_corner = px_bgra(fb, w, 10u32, 10u32)
-    assert abs_diff_u8(p_corner[0u64], 48u8) <= 2u8
-    assert abs_diff_u8(p_corner[2u64], 16u8) <= 2u8
-
-    // Rounded button center (50, 30) -> blue fill [220, 120, 40, 255]
-    let p_btn = px_bgra(fb, w, 50u32, 30u32)
-    assert abs_diff_u8(p_btn[0u64], 220u8) <= 2u8
-    assert abs_diff_u8(p_btn[1u64], 120u8) <= 2u8
-    assert abs_diff_u8(p_btn[2u64], 40u8) <= 2u8
-
-    // Rounded button top border (50, 10) -> bright white border [240, 240, 240]
+    // 1. Background, rounded button corner/center/border, clipped quad, overlay, tri, stroke, image quadrants
+    let checks: [(u32, u32, u8, u8, u8, u8); 13] = [
+        (2u32, 2u32, 16u8, 32u8, 48u8, 2u8),
+        (10u32, 10u32, 16u8, 32u8, 48u8, 2u8),
+        (50u32, 30u32, 40u8, 120u8, 220u8, 2u8),
+        (155u32, 20u32, 16u8, 32u8, 48u8, 2u8),
+        (170u32, 20u32, 200u8, 40u8, 40u8, 2u8),
+        (185u32, 20u32, 16u8, 32u8, 48u8, 2u8),
+        (210u32, 130u32, 250u8, 200u8, 20u8, 2u8),
+        (120u32, 25u32, 40u8, 200u8, 80u8, 2u8),
+        (102u32, 45u32, 16u8, 32u8, 48u8, 2u8),
+        (50u32, 70u32, 255u8, 60u8, 200u8, 2u8),
+        (105u32, 65u32, 255u8, 0u8, 0u8, 0u8),
+        (130u32, 65u32, 0u8, 255u8, 0u8, 0u8),
+        (105u32, 90u32, 0u8, 0u8, 255u8, 0u8),
+    ]
+    for c in checks { assert_px_near(fb, w, c.0, c.1, c.2, c.3, c.4, c.5) }
+    assert_px_near(fb, w, 130u32, 90u32, 255u8, 255u8, 255u8, 0u8)
     let p_brd = px_bgra(fb, w, 50u32, 10u32)
     assert p_brd[0u64] > 200u8 && p_brd[1u64] > 200u8 && p_brd[2u64] > 200u8
 
-    // 3. Clipped quad: (155, 20) outside clip -> background; (170, 20) inside -> red; (185, 20) -> background!
-    let p_clip_left = px_bgra(fb, w, 155u32, 20u32)
-    assert abs_diff_u8(p_clip_left[2u64], 16u8) <= 2u8
-    let p_clip_in = px_bgra(fb, w, 170u32, 20u32)
-    assert abs_diff_u8(p_clip_in[2u64], 200u8) <= 2u8
-    let p_clip_right = px_bgra(fb, w, 185u32, 20u32)
-    assert abs_diff_u8(p_clip_right[2u64], 16u8) <= 2u8
-
-    // 4. Overlay quad at (210, 130) sits ABOVE the full-screen background even though submitted first!
-    let p_ov = px_bgra(fb, w, 210u32, 130u32)
-    assert abs_diff_u8(p_ov[0u64], 20u8) <= 2u8
-    assert abs_diff_u8(p_ov[1u64], 200u8) <= 2u8
-    assert abs_diff_u8(p_ov[2u64], 250u8) <= 2u8
-
-    // 5. Triangle center (120, 25) -> green [80, 200, 40]; outside (102, 45) -> background
-    let p_tri = px_bgra(fb, w, 120u32, 25u32)
-    assert abs_diff_u8(p_tri[0u64], 80u8) <= 2u8
-    assert abs_diff_u8(p_tri[1u64], 200u8) <= 2u8
-    assert abs_diff_u8(p_tri[2u64], 40u8) <= 2u8
-    let p_tri_out = px_bgra(fb, w, 102u32, 45u32)
-    assert abs_diff_u8(p_tri_out[1u64], 32u8) <= 2u8
-
-    // 6. Stroke midpoint (50, 70) -> magenta [200, 60, 255]
-    let p_stroke = px_bgra(fb, w, 50u32, 70u32)
-    assert abs_diff_u8(p_stroke[0u64], 200u8) <= 2u8
-    assert abs_diff_u8(p_stroke[1u64], 60u8) <= 2u8
-    assert abs_diff_u8(p_stroke[2u64], 255u8) <= 2u8
-
-    // 7. Image quadrants at (100, 60, 40, 40): TL red, TR green, BL blue, BR white
-    let p_img_tl = px_bgra(fb, w, 105u32, 65u32)
-    assert p_img_tl[2u64] == 255u8 && p_img_tl[1u64] == 0u8 && p_img_tl[0u64] == 0u8
-    let p_img_tr = px_bgra(fb, w, 130u32, 65u32)
-    assert p_img_tr[2u64] == 0u8 && p_img_tr[1u64] == 255u8 && p_img_tr[0u64] == 0u8
-    let p_img_bl = px_bgra(fb, w, 105u32, 90u32)
-    assert p_img_bl[2u64] == 0u8 && p_img_bl[1u64] == 0u8 && p_img_bl[0u64] == 255u8
-    let p_img_br = px_bgra(fb, w, 130u32, 90u32)
-    assert p_img_br[2u64] == 255u8 && p_img_br[1u64] == 255u8 && p_img_br[0u64] == 255u8
-
-    // 8. TextRun "BLOOD" inside (10..130, 100..128) must paint bright foreground text pixels.
     let lit_text_px: u64 = 0u64
     for ty in 100u32..128u32 {
         for tx in 10u32..130u32 {
             let p = px_bgra(fb, w, tx, ty)
-            if p[0u64] > 180u8 && p[1u64] > 180u8 && p[2u64] > 180u8 {
-                lit_text_px += 1u64
-            }
+            if p[0u64] > 180u8 && p[1u64] > 180u8 && p[2u64] > 180u8 { lit_text_px += 1u64 }
         }
     }
     assert lit_text_px > 20u64
@@ -349,315 +146,120 @@ test "compositor: renders bezier stroke, arc stroke, gradient quad, drop shadow,
     let fonts = font_raster.FaceSet.new()
     let cache = font_raster.GlyphCache.new()
     let no_clip = ui.Rect.zero()
-
-    let white = ui.Color.srgb(240u8, 240u8, 240u8, 1.0)
-    let card = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-    let g_from = ui.Color.srgb(255u8, 0u8, 0u8, 1.0)
-    let g_to = ui.Color.srgb(0u8, 0u8, 255u8, 1.0)
-    let clip_fill = ui.Color.srgb(0u8, 180u8, 60u8, 1.0)
-    let bez_col = ui.Color.srgb(20u8, 20u8, 220u8, 1.0)
-    let arc_col = ui.Color.srgb(220u8, 40u8, 40u8, 1.0)
-
-    // Rounded clip slot 0 at (120, 10, 60, 40) with uniform radius 15
-    let clips: Vec<ui.engine.ClipRect> = [
-        ui.engine.clip_rect_uniform(ui.Rect.new(120.0, 10.0, 60.0, 40.0), 15.0),
-    ]
-
+    let clear = ui.Color.clear()
+    let clips: Vec<ui.engine.ClipRect> = [ui.engine.clip_rect_uniform(ui.Rect.new(120.0, 10.0, 60.0, 40.0), 15.0)]
     let quads: Vec<ui.engine.QuadInst> = [
-        // White background
-        ui.engine.quad(ui.Rect.new(0.0, 0.0, 200.0, 140.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, white, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0),
-        // Drop-shadowed card at (15, 15, 40, 25), sigma 6, dy 4, shadow alpha 0.5
-        ui.engine.quad(ui.Rect.new(15.0, 15.0, 40.0, 25.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 0.0, card, ui.Color.clear(), 6.0, 4.0, 0.5, 1.0),
-        // Horizontal 2-stop gradient from red -> blue at (65, 15, 40, 25)
-        ui.engine.gradient_quad(ui.Rect.new(65.0, 15.0, 40.0, 25.0), no_clip, 0u32, 0.0, g_from, g_to, false, 0.0, 0.0, 1.0),
-        // Solid green rect clipped by rounded clip slot 0
-        ui.engine.quad(ui.Rect.new(120.0, 10.0, 60.0, 40.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, clip_fill, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0).with_clip_ix(0u32),
+        rect_quad(0.0, 0.0, 200.0, 140.0, 0u32, 0.0, 0.0, ui.Color.srgb(240u8, 240u8, 240u8, 1.0), clear),
+        ui.engine.quad(ui.Rect.new(15.0, 15.0, 40.0, 25.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 0.0, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), clear, 6.0, 4.0, 0.5, 1.0),
+        ui.engine.gradient_quad(ui.Rect.new(65.0, 15.0, 40.0, 25.0), no_clip, 0u32, 0.0, ui.Color.srgb(255u8, 0u8, 0u8, 1.0), ui.Color.srgb(0u8, 0u8, 255u8, 1.0), false, 0.0, 0.0, 1.0),
+        rect_quad(120.0, 10.0, 60.0, 40.0, 0u32, 0.0, 0.0, ui.Color.srgb(0u8, 180u8, 60u8, 1.0), clear).with_clip_ix(0u32),
     ]
-
     let strokes: Vec<ui.engine.StrokeInst> = [
-        // Quadratic Bezier curving down through midpoint (40, 75)
-        ui.engine.stroke_inst(
-            10.0, 60.0, 40.0, 90.0, 70.0, 60.0,
-            2.5, 70.0, 0.0, 1.0, 0.0, 0.0,
-            0u32, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, bez_col, 1.0, ui.engine.NO_CLIP,
-        ),
-        // Circular arc centered at (110, 75), radius 15, angle 0..PI (bottom semicircle -> point (110, 90))
-        ui.engine.stroke_inst(
-            110.0, 75.0, 0.0, std.f32.PI, 15.0, 0.0,
-            2.5, 47.0, 0.0, 1.0, 0.0, 0.0,
-            0u32, ui.engine.STROKE_ARC, ui.CAP_ROUND, arc_col, 1.0, ui.engine.NO_CLIP,
-        ),
+        ui.engine.stroke_inst(10.0, 60.0, 40.0, 90.0, 70.0, 60.0, 2.5, 70.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_BEZIER, ui.CAP_ROUND, ui.Color.srgb(20u8, 20u8, 220u8, 1.0), 1.0, ui.engine.NO_CLIP),
+        ui.engine.stroke_inst(110.0, 75.0, 0.0, std.f32.PI, 15.0, 0.0, 2.5, 47.0, 0.0, 1.0, 0.0, 0.0, 0u32, ui.engine.STROKE_ARC, ui.CAP_ROUND, ui.Color.srgb(220u8, 40u8, 40u8, 1.0), 1.0, ui.engine.NO_CLIP),
     ]
-
-    let wrapped_str = "hello world wrapping text across lines"
-    let text_bytes = std.bytes.of_str(wrapped_str)
+    let text_bytes = std.bytes.of_str("hello world wrapping text across lines")
     let runs: Vec<ui.engine.TextRun> = [
-        // Tall box (> line_h * 2.2) triggers multi-line word wrapping
-        ui.engine.text_run(
-            ui.Rect.new(10.0, 95.0, 90.0, 42.0),
-            no_clip,
-            0u32,
-            text_bytes.len().to_u32(),
-            12.0,
-            ui.FACE_REGULAR,
-            0u8,
-            10u8,
-            10u8,
-            10u8,
-            255u8,
-        ),
-        // Narrow single-line box triggers ellipsis truncation
-        ui.engine.text_run(
-            ui.Rect.new(110.0, 105.0, 70.0, 18.0),
-            no_clip,
-            0u32,
-            text_bytes.len().to_u32(),
-            12.0,
-            ui.FACE_REGULAR,
-            1u8,
-            10u8,
-            10u8,
-            10u8,
-            255u8,
-        ),
+        ui.engine.text_run(ui.Rect.new(10.0, 95.0, 90.0, 42.0), no_clip, 0u32, text_bytes.len().to_u32(), 12.0, ui.FACE_REGULAR, 0u8, 10u8, 10u8, 10u8, 255u8),
+        ui.engine.text_run(ui.Rect.new(110.0, 105.0, 70.0, 18.0), no_clip, 0u32, text_bytes.len().to_u32(), 12.0, ui.FACE_REGULAR, 1u8, 10u8, 10u8, 10u8, 255u8),
     ]
-
     let no_tris: [ui.engine.TriInst; 0] = []
     let no_imgs: [ui.engine.ImageInst; 0] = []
     let uploaded: Map<u64, UploadedImage> = Map.new()
+    render_frame(mut fb, w, h, 1.0, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), strokes.view_of(), no_imgs, clips.view_of(), uploaded, fonts, mut cache)
 
-    render_frame(
-        mut fb,
-        w,
-        h,
-        1.0,
-        quads.view_of(),
-        no_tris,
-        runs.view_of(),
-        text_bytes.view_of(),
-        strokes.view_of(),
-        no_imgs,
-        clips.view_of(),
-        uploaded,
-        fonts,
-        mut cache,
-    )
-
-    // Drop shadow directly below card at (35, 42) must darken background (< 240)
     let p_sh = px_bgra(fb, w, 35u32, 42u32)
     assert p_sh[0u64] < 225u8 && p_sh[1u64] < 225u8 && p_sh[2u64] < 225u8
-
-    // Gradient: left edge (67, 25) is red-heavy, right edge (103, 25) is blue-heavy
     let p_gl = px_bgra(fb, w, 67u32, 25u32)
     let p_gr = px_bgra(fb, w, 103u32, 25u32)
-    assert p_gl[2u64] > 200u8 && p_gl[0u64] < 80u8
-    assert p_gr[0u64] > 200u8 && p_gr[2u64] < 80u8
-
-    // Rounded clip: corner (120, 10) is clipped out -> white; center (150, 30) is green
+    assert p_gl[2u64] > 200u8 && p_gl[0u64] < 80u8 && p_gr[0u64] > 200u8 && p_gr[2u64] < 80u8
     let p_rc_out = px_bgra(fb, w, 120u32, 10u32)
-    assert p_rc_out[0u64] > 230u8 && p_rc_out[2u64] > 230u8
     let p_rc_in = px_bgra(fb, w, 150u32, 30u32)
-    assert p_rc_in[1u64] > 160u8 && p_rc_in[2u64] < 20u8
-
-    // Bezier midpoint at t=0.5 is (40, 75) -> blue stroke
+    assert p_rc_out[0u64] > 230u8 && p_rc_out[2u64] > 230u8 && p_rc_in[1u64] > 160u8 && p_rc_in[2u64] < 20u8
     let p_bez = px_bgra(fb, w, 40u32, 75u32)
-    assert p_bez[0u64] > 180u8 && p_bez[2u64] < 60u8
-
-    // Arc bottom at angle PI/2 is (110, 90) -> red stroke
     let p_arc = px_bgra(fb, w, 110u32, 90u32)
-    assert p_arc[2u64] > 180u8 && p_arc[0u64] < 80u8
+    assert p_bez[0u64] > 180u8 && p_bez[2u64] < 60u8 && p_arc[2u64] > 180u8 && p_arc[0u64] < 80u8
 
-    // Wrapped text painted dark pixels across BOTH first and second lines
     let top_dark: u64 = 0u64
     let bot_dark: u64 = 0u64
     for tx in 10u32..100u32 {
-        for ty in 95u32..112u32 {
-            if px_bgra(fb, w, tx, ty)[0u64] < 100u8 { top_dark += 1u64 }
-        }
-        for ty in 113u32..136u32 {
-            if px_bgra(fb, w, tx, ty)[0u64] < 100u8 { bot_dark += 1u64 }
-        }
+        for ty in 95u32..112u32 { if px_bgra(fb, w, tx, ty)[0u64] < 100u8 { top_dark += 1u64 } }
+        for ty in 112u32..136u32 { if px_bgra(fb, w, tx, ty)[0u64] < 100u8 { bot_dark += 1u64 } }
     }
     assert top_dark > 10u64 && bot_dark > 10u64
 }
 
-test "compositor: encode_bgra_png emits valid PNG signature and chunks" {
-    let bgra: Vec<u8> = [
-        255u8, 0u8, 0u8, 255u8,
-        0u8, 255u8, 0u8, 255u8,
-        0u8, 0u8, 255u8, 255u8,
-        255u8, 255u8, 255u8, 255u8,
-    ]
-    let png = encode_bgra_png(bgra.view_of(), 2u32, 2u32)
-    assert png.len() > 40u64
-    assert png[0u64] == 137u8 && png[1u64] == 80u8 && png[2u64] == 78u8 && png[3u64] == 71u8
-    assert png[4u64] == 13u8 && png[5u64] == 10u8 && png[6u64] == 26u8 && png[7u64] == 10u8
-    assert png[12u64] == 73u8 && png[13u64] == 72u8 && png[14u64] == 68u8 && png[15u64] == 82u8
-
-    // Multi-block PNG (> 65535 raw bytes): verify incremental IDAT CRC-32 matches whole-chunk CRC-32
-    let big: Vec<u8> = Vec.filled(200u64 * 100u64 * 4u64, 0xABu8)
-    let big_png = encode_bgra_png(big.view_of(), 200u32, 100u32)
-    let idat_len = (big_png[33u64].to_u32() << 24u32)
-        | (big_png[34u64].to_u32() << 16u32)
-        | (big_png[35u64].to_u32() << 8u32)
-        | big_png[36u64].to_u32()
-    let crc_pos = 41u64 + idat_len.to_u64()
-    let got_crc = (big_png[crc_pos].to_u32() << 24u32)
-        | (big_png[crc_pos + 1u64].to_u32() << 16u32)
-        | (big_png[crc_pos + 2u64].to_u32() << 8u32)
-        | big_png[crc_pos + 3u64].to_u32()
-    let want_crc = std.hash.crc32(big_png.view_of()[37u64..crc_pos])
-    assert got_crc == want_crc
+priv fn read_be_u32(b: [u8], at: u64) -> u32 {
+    (b[at].to_u32() << 24u32) | (b[at + 1u64].to_u32() << 16u32) | (b[at + 2u64].to_u32() << 8u32) | b[at + 3u64].to_u32()
 }
 
-test "wayland_host: headless WindowHost layer lifecycle, font metrics, field offsets, present, and read_pixels" {
-    provide { std.sys.Host, WaylandShm, WaylandHost } {
-        assert WindowHost.capabilities() == ui.CAP_TRIS
-        assert WindowHost.now_ns() > 0u64
+test "compositor: encode_bgra_png emits valid PNG signature and chunks" {
+    let bgra: Vec<u8> = [255u8, 0u8, 0u8, 255u8, 0u8, 255u8, 0u8, 255u8, 0u8, 0u8, 255u8, 255u8, 255u8, 255u8, 255u8, 255u8]
+    let png = encode_bgra_png(bgra.view_of(), 2u32, 2u32)
+    assert png.len() > 40u64
+    assert png.view_of()[0u64..8u64] == [137u8, 80u8, 78u8, 71u8, 13u8, 10u8, 26u8, 10u8]
+    assert png.view_of()[12u64..16u64] == [73u8, 72u8, 68u8, 82u8]
 
-        let title = std.bytes.of_str("Wayland Headless")
-        let host = WindowHost.open(120u64, 80u64, title.view_of(), ui.WINDOW_HEADLESS_DAEMON)
-        assert host != 0u64
-
-        // Font metrics & text measurement
-        let fm: [f32; 4] = [0.0; 4]
-        assert WindowHost.font_metrics(host, 16.0, 0u64, mut fm) == 4u64
-        assert fm[0u64] > 0.0 && fm[1u64] >= 0.0 && fm[3u64] > 0.0
-
-        let hello = std.bytes.of_str("Hello")
-        let empty_b: [u8; 0] = []
-        let mw = WindowHost.measure_text(host, hello.view_of(), 16.0, 0u64, empty_b)
-        assert mw > 0.0
-
-        let byte_offs: [u64; 3] = [0u64, 2u64, 5u64]
-        let carets: [f32; 3] = [0.0; 3]
-        assert WindowHost.field_offsets(host, hello.view_of(), 16.0, 0u64, byte_offs, mut carets) == 3u64
-        assert carets[0u64] == 0.0 && carets[1u64] > 0.0 && carets[2u64] > carets[1u64]
-
-        // Clipboard & posted events
-        let clip_in = std.bytes.of_str("https://example.com")
-        assert WindowHost.clipboard_write(host, clip_in.view_of()) == 1u64
-        let clip_out: [u8; 64] = [0u8; 64]
-        assert WindowHost.clipboard_read(host, mut clip_out) == clip_in.len()
-        assert clip_out[0u64] == 'h'
-
-        assert WindowHost.post_event(host, ui.engine.EV_KEY.to_u64(), 0u64, 13i64, 0i64) == 1u64
-        let evs: [ui.engine.HostEvent; 4] = [
-            ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 4
-        ]
-        assert WindowHost.poll(host, 0u64, mut evs) == 1u64
-        assert evs[0u64].kind == ui.engine.EV_KEY && evs[0u64].a == 13
-
-        // Present solid teal frame & read_pixels back
-        let teal = ui.Color.srgb(20u8, 180u8, 160u8, 1.0)
-        let quads: [ui.engine.QuadInst; 1] = [
-            ui.engine.quad(
-                ui.Rect.new(0.0, 0.0, 120.0, 80.0),
-                ui.Rect.zero(),
-                ui.engine.QUAD_RECT,
-                0u32,
-                0.0,
-                0.0,
-                teal,
-                ui.Color.clear(),
-                0.0,
-                0.0,
-                0.0,
-                1.0,
-            ),
-        ]
-        let no_tris: [ui.engine.TriInst; 0] = []
-        let no_icons: [ui.engine.IconRun; 0] = []
-        let no_runs: [ui.engine.TextRun; 0] = []
-        let no_strokes: [ui.engine.StrokeInst; 0] = []
-        let no_imgs: [ui.engine.ImageInst; 0] = []
-        let no_clips: [ui.engine.ClipRect; 0] = []
-        let us = WindowHost.present_frame(
-            host,
-            quads,
-            no_tris,
-            no_icons,
-            no_runs,
-            empty_b,
-            no_strokes,
-            no_imgs,
-            no_clips,
-            ui.PRESENT_OFFSCREEN,
-            0u64,
-        )
-        assert us > 0u64
-
-        let empty_mut: [u8; 0] = []
-        let sz = ui.PixelSize.unpack(WindowHost.read_pixels(host, mut empty_mut))
-        assert sz.w == 120u32 && sz.h == 80u32
-
-        let dst: Vec<u8> = []
-        for _ in 0u64..sz.byte_len() { dst.push(0u8) }
-        let read_n = WindowHost.read_pixels(host, mut dst.items.slice_mut(0u64, dst.len()))
-        assert read_n == sz.byte_len()
-        let p = px_bgra(dst, 120u32, 60u32, 40u32)
-        assert abs_diff_u8(p[0u64], 160u8) <= 2u8
-        assert abs_diff_u8(p[1u64], 180u8) <= 2u8
-        assert abs_diff_u8(p[2u64], 20u8) <= 2u8
-        assert p[3u64] == 255u8
-
-        assert WindowHost.close(host) == 0u64
-    }
+    let big: Vec<u8> = Vec.filled(200u64 * 100u64 * 4u64, 0xABu8)
+    let big_png = encode_bgra_png(big.view_of(), 200u32, 100u32)
+    let idat_len = read_be_u32(big_png.view_of(), 33u64)
+    let crc_pos = 41u64 + idat_len.to_u64()
+    assert read_be_u32(big_png.view_of(), crc_pos) == std.hash.crc32(big_png.view_of()[37u64..crc_pos])
 }
 
 priv fn draw_scene_demo(label: str, mut v: ui.View<u32>) {
-    let bg = ui.Color.srgb(24u8, 36u8, 56u8, 1.0)
-    let fg = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-    let bg_st = v.style(ui.Style { bg: .Some(bg) })
-    let txt_st = v.style(ui.Style { color: .Some(fg) })
-    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }, { mut v => {
-        v.text("lbl", label, txt_st)
-    } })
+    let bg_st = v.style(ui.Style { bg: .Some(ui.Color.srgb(24u8, 36u8, 56u8, 1.0)) })
+    let txt_st = v.style(ui.Style { color: .Some(ui.Color.srgb(255u8, 255u8, 255u8, 1.0)) })
+    v.col("root", ui.Box { w: .Fill, h: .Fill, style: bg_st }, { mut v => { v.text("lbl", label, txt_st) } })
 }
 
-test "wayland_window: ui.Scene step_with and present via WaylandWindow Backend" {
+priv fn pump_maximize_state(
+    mut win: WaylandWindow, mut scene: ui.Scene<u32>, mut label: str, mut evs: [ui.engine.HostEvent], want_max: bool,
+) needs { WaylandShm } {
+    for _ in 0u64..10u64 {
+        let alive = win.poll_inputs_with(30u64, mut evs, mut scene, mut label, draw_scene_demo, |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds })
+        assert alive
+        let _ = win.step_with(mut scene, label, draw_scene_demo)
+        let _ = win.present(scene)
+        if win.is_maximized() == want_max { break }
+    }
+}
+
+test "wayland_window: ui.Scene step_with, font/clipboard/image APIs, HiDPI, and present via WaylandWindow Backend" {
     provide { std.sys.Host, WaylandShm } {
         let win = WaylandWindow.open_headless(200.0, 100.0, .Dark)
         assert win.is_open()
+        assert win.set_title("Headless Test") && win.set_theme(.Light) && win.set_min_size(120.0, 80.0)
+        assert win.set_ui_scale(1500u64) && win.ui_scale() == 1.5 && win.set_ui_scale(1000u64) && win.ui_scale() == 1.0
 
-        // HiDPI buffer scale API stays backward-compatible at scale 1 and accepts scaled values.
-        assert win.buffer_scale() == 1
-        assert win.output_scale() == 1.0
-        assert win.apply_buffer_scale(2)
-        assert win.buffer_scale() == 2
-        assert win.apply_buffer_scale(1)
-        assert win.buffer_scale() == 1
-        assert !win.apply_buffer_scale(0)
-        assert win.frame_ready()
+        // Font metrics, measure_text, field_offsets, clipboard, image upload/release
+        let .Some(fm) = win.font_metrics(16.0, ui.FACE_REGULAR) else { assert false; return }
+        assert fm.ascent > 0.0 && fm.descent >= 0.0 && fm.cap_height > 0.0
+        assert win.measure_text("Hello", 16.0, ui.FACE_REGULAR) > 0.0
+        let offs = win.field_offsets("Hello", 16.0, ui.FACE_REGULAR, [0u64, 2u64, 5u64])
+        assert offs.len() == 3u64 && offs[0u64] == 0.0 && offs[1u64] > 0.0 && offs[2u64] > offs[1u64]
+        assert win.clipboard_write("https://example.com") && (win.clipboard_read() ?? "") == "https://example.com"
+        let img_id = win.upload_image([255u8, 0u8, 0u8, 255u8], 1u64, 1u64)
+        assert !img_id.is_none()
+        win.release_image(img_id)
+
+        // HiDPI buffer scale + present + read_pixels
+        assert win.buffer_scale() == 1 && win.output_scale() == 1.0 && win.frame_ready()
+        assert win.apply_buffer_scale(2) && win.buffer_scale() == 2 && win.apply_buffer_scale(1) && !win.apply_buffer_scale(0)
 
         let scene = ui.Scene.open<u32>(256, 200.0, 100.0)
         let _ = win.step_with(mut scene, "Wayland", draw_scene_demo)
-        let us = win.present(scene)
-        assert us > 0u64
-
+        assert win.present(scene) > 0u64
         let sz = win.pixel_size()
         assert sz.w == 200u32 && sz.h == 100u32
-        let dst: Vec<u8> = []
-        for _ in 0u64..sz.byte_len() { dst.push(0u8) }
+        let dst: Vec<u8> = Vec.filled(sz.byte_len(), 0u8)
         assert win.read_pixels(mut dst.items.slice_mut(0u64, dst.len())) == sz.byte_len()
+        assert_px_near(dst, 200u32, 190u32, 90u32, 24u8, 36u8, 56u8, 2u8)
 
-        // Background color (24, 36, 56) -> BGRA [56, 36, 24, 255] at bottom-right corner
-        let p = px_bgra(dst, 200u32, 190u32, 90u32)
-        assert abs_diff_u8(p[0u64], 56u8) <= 2u8
-        assert abs_diff_u8(p[1u64], 36u8) <= 2u8
-        assert abs_diff_u8(p[2u64], 24u8) <= 2u8
-        assert p[3u64] == 255u8
+        assert win.apply_buffer_scale(2) && win.present(scene) > 0u64 && win.fb.len() == 400u64 * 200u64 * 4u64
+        assert win.apply_buffer_scale(1) && win.present(scene) > 0u64 && win.fb.len() == 200u64 * 100u64 * 4u64
 
-        // HiDPI scale=2 renders a 2x physical framebuffer while preserving logical layout size.
-        assert win.apply_buffer_scale(2)
-        let us_hi = win.present(scene)
-        assert us_hi > 0u64
-        assert win.fb.len() == 400u64 * 200u64 * 4u64
-        assert win.apply_buffer_scale(1)
-        let _ = win.present(scene)
-        assert win.fb.len() == 200u64 * 100u64 * 4u64
-
-        // Screenshot PNG write + read-back verification
+        // Screenshot PNG write + read-back
         let tmp = std.r#test.TempDir.with_prefix("wayland-shm-shot")?
         let shot_path = std.path.join(tmp.path(), "frame.png")
         let shot_ok = win.screenshot(shot_path)
@@ -665,78 +267,30 @@ test "wayland_window: ui.Scene step_with and present via WaylandWindow Backend" 
         tmp.close()?
         assert shot_ok
         let .Some(saved) = saved_opt else { assert false; return }
-        assert saved.len() > 64u64
-        assert saved[0u64] == 137u8 && saved[1u64] == 80u8 && saved[2u64] == 78u8 && saved[3u64] == 71u8
+        assert saved.len() > 64u64 && saved.view_of()[0u64..4u64] == [137u8, 80u8, 78u8, 71u8]
 
-        // Headless poll_inputs_with routes resize and quit events cleanly into both window and ui.Scene
-        let evs: [ui.engine.HostEvent; 4] = [
-            ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 4
-        ]
+        // Headless poll_inputs_with routes resize and quit events
+        let evs: [ui.engine.HostEvent; 4] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 4]
         assert win.post_event(ui.engine.EV_RESIZE, 0u32, 320 * 16, 180 * 16)
         let label = "Wayland"
-        let alive1 = win.poll_inputs_with(
-            0u64,
-            mut evs,
-            mut scene,
-            mut label,
-            draw_scene_demo,
-            |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds },
-        )
-        assert alive1
-        assert win.width == 320u32 && win.height == 180u32
-        assert scene.slab.v.vw == 320.0 && scene.slab.v.vh == 180.0
+        assert win.poll_inputs_with(0u64, mut evs, mut scene, mut label, draw_scene_demo, |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds })
+        assert win.width == 320u32 && win.height == 180u32 && scene.slab.v.vw == 320.0 && scene.slab.v.vh == 180.0
+        assert !(win.step_with(mut scene, "Wayland", draw_scene_demo) is ui.engine.FrameKind.Idle)
+        assert win.present(scene) > 0u64 && win.pixel_size().w == 320u32 && win.pixel_size().h == 180u32
+        let dst2: Vec<u8> = Vec.filled(win.pixel_size().byte_len(), 0u8)
+        assert win.read_pixels(mut dst2.items.slice_mut(0u64, dst2.len())) == dst2.len()
+        assert_px_near(dst2, 320u32, 310u32, 170u32, 24u8, 36u8, 56u8, 2u8)
 
-        let rk = win.step_with(mut scene, "Wayland", draw_scene_demo)
-        assert !(rk is ui.engine.FrameKind.Idle)
-        let us2 = win.present(scene)
-        assert us2 > 0u64
-        let sz2 = win.pixel_size()
-        assert sz2.w == 320u32 && sz2.h == 180u32
-        let dst2: Vec<u8> = []
-        for _ in 0u64..sz2.byte_len() { dst2.push(0u8) }
-        assert win.read_pixels(mut dst2.items.slice_mut(0u64, dst2.len())) == sz2.byte_len()
-        let p2 = px_bgra(dst2, 320u32, 310u32, 170u32)
-        assert abs_diff_u8(p2[0u64], 56u8) <= 2u8
-        assert abs_diff_u8(p2[1u64], 36u8) <= 2u8
-        assert abs_diff_u8(p2[2u64], 24u8) <= 2u8
-        assert p2[3u64] == 255u8
-
-        // Headless window-management methods return false cleanly without a compositor handle
-        assert !win.is_maximized()
-        assert !win.has_ssd()
-        assert !win.toggle_maximize()
-        assert !win.minimize()
-        assert !win.start_move()
-
+        assert !win.is_maximized() && !win.has_ssd() && !win.toggle_maximize() && !win.minimize() && !win.start_move()
         assert win.post_event(ui.engine.EV_QUIT, 0u32, 0, 0)
-        let alive2 = win.poll_inputs_with(
-            0u64,
-            mut evs,
-            mut scene,
-            mut label,
-            draw_scene_demo,
-            |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds },
-        )
-        assert !alive2
-
+        assert !win.poll_inputs_with(0u64, mut evs, mut scene, mut label, draw_scene_demo, |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds })
         win.close()
-        assert !win.is_open()
-        assert !win.is_maximized()
-        assert !win.has_ssd()
-        assert !win.toggle_maximize()
-        assert !win.minimize()
-        assert !win.start_move()
+        assert !win.is_open() && !win.is_maximized() && !win.has_ssd() && !win.toggle_maximize() && !win.minimize() && !win.start_move()
 
         // Zero / invalid handles return 0 safely at the C FFI boundary
-        assert WaylandShm.toggle_maximize(0u64) == 0u64
-        assert WaylandShm.minimize(0u64) == 0u64
-        assert WaylandShm.start_move(0u64) == 0u64
-        assert WaylandShm.is_maximized(0u64) == 0u64
-        assert WaylandShm.has_ssd(0u64) == 0u64
-        assert WaylandShm.get_output_scale(0u64) == 0u64
-        assert WaylandShm.set_buffer_scale(0u64, 2) == 0u64
-        assert WaylandShm.get_buffer_scale(0u64) == 0u64
-        assert WaylandShm.frame_ready(0u64) == 0u64
+        assert WaylandShm.toggle_maximize(0u64) == 0u64 && WaylandShm.minimize(0u64) == 0u64 && WaylandShm.start_move(0u64) == 0u64
+        assert WaylandShm.is_maximized(0u64) == 0u64 && WaylandShm.has_ssd(0u64) == 0u64 && WaylandShm.get_output_scale(0u64) == 0u64
+        assert WaylandShm.set_buffer_scale(0u64, 2) == 0u64 && WaylandShm.get_buffer_scale(0u64) == 0u64 && WaylandShm.frame_ready(0u64) == 0u64
         let empty_b: [u8; 0] = []
         let rects4: [i32; 4] = [0; 4]
         assert WaylandShm.present_damaged_multi(0u64, empty_b, 0u32, 0u32, rects4, 0u64) == 0u64
@@ -744,47 +298,27 @@ test "wayland_window: ui.Scene step_with and present via WaylandWindow Backend" 
 }
 
 test "wayland_shm: live Wayland window open, present, poll, and close smoke test" {
-    provide { std.sys.Host, WaylandShm, WaylandHost } {
-        let wl_disp = std.sys.Env.var("WAYLAND_DISPLAY") ?? ""
-        if wl_disp.is_empty() {
-            return
-        }
-
-        // 1. Direct C shim smoke test on live Wayland compositor
+    provide { std.sys.Host, WaylandShm } {
+        if (std.sys.Env.var("WAYLAND_DISPLAY") ?? "").is_empty() { return }
         let title = std.bytes.of_str("Wayland SHM Smoke")
         let handle = WaylandShm.open(320u64, 200u64, title.view_of(), 0u64)
         assert handle != 0u64
-
         let sz = WaylandShm.get_size(handle)
         let w = (sz >> 32u64).to_u32()
         let h = (sz & 0xFFFFFFFFu64).to_u32()
         assert w > 0u32 && h > 0u32
-
-        let px: Vec<u8> = Vec.with_capacity(w.to_u64() * h.to_u64() * 4u64)
-        for _ in 0u64..(w.to_u64() * h.to_u64()) {
-            px.push(210u8) // B
-            px.push(110u8) // G
-            px.push(30u8)  // R
-            px.push(255u8) // A
-        }
-        assert WaylandShm.get_output_scale(handle) >= 1u64
-        assert WaylandShm.get_buffer_scale(handle) == 1u64
-        assert WaylandShm.frame_ready(handle) == 1u64
-        assert WaylandShm.set_buffer_scale(handle, 2) == 1u64
-        assert WaylandShm.get_buffer_scale(handle) == 2u64
-        assert WaylandShm.set_buffer_scale(handle, 1) == 1u64
-        assert WaylandShm.get_buffer_scale(handle) == 1u64
+        let px: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4u64, 0u8)
+        fill_solid_rect_fast(mut px, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), 30u8, 110u8, 210u8, 255u8)
+        assert WaylandShm.get_output_scale(handle) >= 1u64 && WaylandShm.get_buffer_scale(handle) == 1u64 && WaylandShm.frame_ready(handle) == 1u64
+        assert WaylandShm.set_buffer_scale(handle, 2) == 1u64 && WaylandShm.get_buffer_scale(handle) == 2u64
+        assert WaylandShm.set_buffer_scale(handle, 1) == 1u64 && WaylandShm.get_buffer_scale(handle) == 1u64
         assert WaylandShm.present(handle, px.view_of(), w, h) == 1u64
         let mrects: [i32; 8] = [0, 0, 8, 8, 4, 4, 8, 8]
         assert WaylandShm.present_damaged_multi(handle, px.view_of(), w, h, mrects, 2u64) == 1u64
-
-        let evs: [ui.engine.HostEvent; 16] = [
-            ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 16
-        ]
+        let evs: [ui.engine.HostEvent; 16] = [ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }; 16]
         let _ = WaylandShm.poll(handle, 50u64, mut evs)
         assert WaylandShm.close(handle) == 0u64
 
-        // 2. End-to-end ui.Scene + WaylandWindow live presentation & window-management smoke test
         let win = WaylandWindow.open(520.0, 400.0, "Wayland Live UI Smoke", .Dark)
         assert win.is_open()
         let orig_w = win.width
@@ -792,55 +326,19 @@ test "wayland_shm: live Wayland window open, present, poll, and close smoke test
         let scene = ui.Scene.open<u32>(256, orig_w.to_f32(), orig_h.to_f32())
         let label = "Wayland SHM"
         let _ = win.step_with(mut scene, label, draw_scene_demo)
-        let us = win.present(scene)
-        assert us > 0u64
-
-        // Probe compositor decoration & window-management requests cleanly
+        assert win.present(scene) > 0u64
         let _ = win.has_ssd()
         let _ = win.start_move()
-
-        // Request maximize and pump live Wayland configure + relayout + present cycle
         assert win.toggle_maximize()
-        for _ in 0u64..10u64 {
-            let alive = win.poll_inputs_with(
-                30u64,
-                mut evs,
-                mut scene,
-                mut label,
-                draw_scene_demo,
-                |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds },
-            )
-            assert alive
-            let _ = win.step_with(mut scene, label, draw_scene_demo)
-            let _ = win.present(scene)
-            if win.is_maximized() { break }
-        }
-
-        // If compositor granted maximize, unmaximize and verify size restores cleanly
+        pump_maximize_state(mut win, mut scene, mut label, mut evs, true)
         if win.is_maximized() {
             assert win.toggle_maximize()
-            for _ in 0u64..10u64 {
-                let alive = win.poll_inputs_with(
-                    30u64,
-                    mut evs,
-                    mut scene,
-                    mut label,
-                    draw_scene_demo,
-                    |mut _s: str, move _m: u32, move cmds: ui.Cmds<u32>| { cmds },
-                )
-                assert alive
-                let _ = win.step_with(mut scene, label, draw_scene_demo)
-                let _ = win.present(scene)
-                if !win.is_maximized() { break }
-            }
-            assert !win.is_maximized()
-            assert win.width == orig_w && win.height == orig_h
+            pump_maximize_state(mut win, mut scene, mut label, mut evs, false)
+            assert !win.is_maximized() && win.width == orig_w && win.height == orig_h
             assert scene.slab.v.vw == orig_w.to_f32() && scene.slab.v.vh == orig_h.to_f32()
         }
-
         assert win.minimize()
         let _ = WaylandShm.poll(win.wl_handle, 50u64, mut evs)
-
         win.close()
         assert !win.is_open()
     }
@@ -857,255 +355,122 @@ test "compositor: hot-cache repeated frame rasterization hits 100% shape+glyph c
         let w: u32 = 1220u32
         let h: u32 = 820u32
         let no_clip = ui.Rect.zero()
-        let bg = ui.Color.srgb(18u8, 18u8, 22u8, 1.0)
+        let quads: Vec<ui.engine.QuadInst> = [rect_quad(0.0, 0.0, 1220.0, 820.0, 0u32, 0.0, 0.0, ui.Color.srgb(18u8, 18u8, 22u8, 1.0), ui.Color.clear())]
         let card_bg = ui.Color.srgb(30u8, 30u8, 36u8, 1.0)
         let card_brd = ui.Color.srgb(68u8, 68u8, 82u8, 1.0)
-
-        let quads: Vec<ui.engine.QuadInst> = [
-            ui.engine.quad(ui.Rect.new(0.0, 0.0, 1220.0, 820.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bg, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0),
-        ]
         let text_buf = std.bytes.Bytes.new()
         let runs: Vec<ui.engine.TextRun> = []
-
-        // Build 30 rounded bordered cards + 150 text runs (realistic interactive page frame)
         for row in 0u64..6u64 {
             for col in 0u64..5u64 {
                 let cx = 20.0 + col.to_f32() * 236.0
                 let cy = 20.0 + row.to_f32() * 130.0
-                quads.push(ui.engine.quad(
-                    ui.Rect.new(cx, cy, 224.0, 118.0),
-                    no_clip,
-                    ui.engine.QUAD_RECT,
-                    0u32,
-                    10.0,
-                    1.0,
-                    card_bg,
-                    card_brd,
-                    0.0,
-                    0.0,
-                    0.0,
-                    1.0,
-                ))
+                quads.push(rect_quad(cx, cy, 224.0, 118.0, 0u32, 10.0, 1.0, card_bg, card_brd))
                 for line in 0u64..5u64 {
-                    let s = if line == 0u64 {
-                        "Card #${row * 5u64 + col} Heading"
-                    } else {
-                        "Line ${line}: AV To quick brown fox 100%"
-                    }
+                    let s = if line == 0u64 { "Card #${row * 5u64 + col} Heading" } else { "Line ${line}: AV To quick brown fox 100%" }
                     let off = text_buf.len().to_u32()
                     text_buf.push_str(s)
-                    let slen = text_buf.len().to_u32() - off
                     let face = if line == 0u64 { ui.FACE_BOLD } else if line == 4u64 { ui.FACE_MONO } else { ui.FACE_REGULAR }
-                    runs.push(ui.engine.text_run(
-                        ui.Rect.new(cx + 12.0, cy + 10.0 + line.to_f32() * 20.0, 200.0, 18.0),
-                        no_clip,
-                        off,
-                        slen,
-                        if line == 0u64 { 14.0 } else { 12.0 },
-                        face,
-                        0u8,
-                        235u8,
-                        238u8,
-                        245u8,
-                        255u8,
-                    ))
+                    runs.push(ui.engine.text_run(ui.Rect.new(cx + 12.0, cy + 10.0 + line.to_f32() * 20.0, 200.0, 18.0), no_clip, off, text_buf.len().to_u32() - off, if line == 0u64 { 14.0 } else { 12.0 }, face, 0u8, 235u8, 238u8, 245u8, 255u8))
                 }
             }
         }
-
-        let no_tris: [ui.engine.TriInst; 0] = []
-        let no_strokes: [ui.engine.StrokeInst; 0] = []
-        let no_imgs: [ui.engine.ImageInst; 0] = []
-        let no_clips: [ui.engine.ClipRect; 0] = []
-        let uploaded: Map<u64, UploadedImage> = Map.new()
         let text_bytes = std.bytes.Bytes.into_vec(move text_buf)
-
         let fb: Vec<u8> = []
         let cache = font_raster.GlyphCache.new()
-
-        // Cold frame 1: pre-warms shaped runs + populates glyph cache
         let tc0 = WaylandShm.now_ns()
-        render_frame(
-            mut fb,
-            w,
-            h,
-            1.0,
-            quads.view_of(),
-            no_tris,
-            runs.view_of(),
-            text_bytes.view_of(),
-            no_strokes,
-            no_imgs,
-            no_clips,
-            uploaded,
-            fonts,
-            mut cache,
-        )
+        render_quads_runs(mut fb, w, h, quads.view_of(), runs.view_of(), text_bytes.view_of(), fonts, mut cache)
         let tc1 = WaylandShm.now_ns()
         let first_fb = fb.clone()
         let misses_after_cold = cache.misses
-        let shape_misses_after_cold = cache.shape_misses
         let hits_per_frame = cache.shape_hits
-        assert hits_per_frame >= 150u64
-        assert shape_misses_after_cold == 0u64
+        assert hits_per_frame >= 150u64 && cache.shape_misses == 0u64
 
-        // Hot frames 2..=11: 100% cache hit on both shaped runs and rasterized glyphs
         let th0 = WaylandShm.now_ns()
-        for _ in 0u64..10u64 {
-            render_frame(
-                mut fb,
-                w,
-                h,
-                1.0,
-                quads.view_of(),
-                no_tris,
-                runs.view_of(),
-                text_bytes.view_of(),
-                no_strokes,
-                no_imgs,
-                no_clips,
-                uploaded,
-                fonts,
-                mut cache,
-            )
-        }
+        for _ in 0u64..10u64 { render_quads_runs(mut fb, w, h, quads.view_of(), runs.view_of(), text_bytes.view_of(), fonts, mut cache) }
         let th1 = WaylandShm.now_ns()
-
-        assert cache.misses == misses_after_cold
-        assert cache.shape_misses == shape_misses_after_cold
-        assert cache.shape_hits == hits_per_frame * 11u64
-        assert fb == first_fb
+        assert cache.misses == misses_after_cold && cache.shape_misses == 0u64 && cache.shape_hits == hits_per_frame * 11u64 && fb == first_fb
 
         let tp0 = WaylandShm.now_ns()
         let png = encode_bgra_png(fb.view_of(), w, h)
         let tp1 = WaylandShm.now_ns()
-        assert png.len() > (w.to_u64() * h.to_u64() * 4u64)
-
-        let load_us = (t1 - t0) / 1000u64
-        let ft_us = (t2 - t1) / 1000u64
-        let cold_us = (tc1 - tc0) / 1000u64
-        let hot_avg_us = (th1 - th0) / 10_000u64
-        let png_us = (tp1 - tp0) / 1000u64
+        assert png.len() > w.to_u64() * h.to_u64() * 4u64
         assert t1 >= t0 && t2 >= t1 && tc1 >= tc0 && th1 >= th0 && tp1 >= tp0
-        assert load_us < 60_000_000u64 && ft_us < 60_000_000u64 && cold_us < 60_000_000u64 && hot_avg_us < 60_000_000u64 && png_us < 60_000_000u64
+        assert (t1 - t0) / 1000u64 < 60_000_000u64 && (t2 - t1) / 1000u64 < 60_000_000u64
+            && (tc1 - tc0) / 1000u64 < 60_000_000u64 && (th1 - th0) / 10_000u64 < 60_000_000u64 && (tp1 - tp0) / 1000u64 < 60_000_000u64
     }
 }
 
-/// Brute-force per-pixel SDF reference for rounded bordered QUAD_RECT (no fast-core or 1D edge skipping).
-priv fn render_rounded_rect_reference(
-    mut fb: Vec<u8>,
-    fb_w: i32,
-    fb_h: i32,
-    scale: f32,
-    q: ui.engine.QuadInst,
-) {
+priv fn render_rounded_rect_reference(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, q: ui.engine.QuadInst) {
     let rect = std.simd.f32x4.to_array(q.rect)
-    let rx = rect[0u64]
-    let ry = rect[1u64]
-    let rw = rect[2u64]
-    let rh = rect[3u64]
     let fill_lin = unpack_f16x4(q.fill)
     let sec_lin = unpack_f16x4(q.second_ink)
     let r4 = unpack_f16x4(q.radii)
-    let b4 = unpack_f16x4(q.border)
-    let bw = max_f32(b4[0u64], 0.0)
+    let bw = max_f32(unpack_f16x4(q.border)[0u64], 0.0)
     let has_border = bw > 0.01 && sec_lin[3u64] > 0.001
     let squircle = (q.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
-    let aa = 0.5 / max_f32(scale, 1.0)
     let inv_scale = 1.0 / max_f32(scale, 1.0e-4)
-    let inv_2aa = 0.5 / max_f32(aa, 1.0e-5)
+    let inv_2aa = 0.5 / max_f32(0.5 / max_f32(scale, 1.0), 1.0e-5)
     let fill_srgb = lin_premul_to_srgb_u8(fill_lin[0u64], fill_lin[1u64], fill_lin[2u64], fill_lin[3u64])
     let brd_srgb = lin_premul_to_srgb_u8(sec_lin[0u64], sec_lin[1u64], sec_lin[2u64], sec_lin[3u64])
-    let hx = rw * 0.5
-    let hy = rh * 0.5
-    let cx = rx + hx
-    let cy = ry + hy
+    let hx = rect[2u64] * 0.5
+    let hy = rect[3u64] * 0.5
+    let cx = rect[0u64] + hx
+    let cy = rect[1u64] + hy
     let stride = fb_w.to_u64() * 4u64
-    let px0 = floor_px((rx - 1.5) * scale, 0, fb_w)
-    let py0 = floor_px((ry - 1.5) * scale, 0, fb_h)
-    let px1 = ceil_px((rx + rw + 1.5) * scale, 0, fb_w)
-    let py1 = ceil_px((ry + rh + 1.5) * scale, 0, fb_h)
-
-    let py = py0
-    while py < py1 {
-        let pt_y = (py.to_f32() + 0.5) * inv_scale
-        let rel_y = pt_y - cy
+    for py in floor_px((rect[1u64] - 1.5) * scale, 0, fb_h)..ceil_px((rect[1u64] + rect[3u64] + 1.5) * scale, 0, fb_h) {
+        let rel_y = (py.to_f32() + 0.5) * inv_scale - cy
         let row = py.to_u64() * stride
-        let px = px0
-        while px < px1 {
-            let pt_x = (px.to_f32() + 0.5) * inv_scale
-            let rel_x = pt_x - cx
-            let rad = corner_radius_at(rel_x, rel_y, r4[0u64], r4[1u64], r4[2u64], r4[3u64])
-            let d = sdf_rrect(rel_x, rel_y, hx, hy, rad, squircle)
-            let fill_cov = ui.clamp01(0.5 - d * inv_2aa)
-            if fill_cov > 0.0005 {
-                let idx = row + px.to_u64() * 4u64
-                if has_border {
-                    let inner_cov = ui.clamp01(0.5 - (d + bw) * inv_2aa)
-                    let ring_cov = ui.clamp01(fill_cov - inner_cov)
-                    let body_cov = max_f32(fill_cov - ring_cov, 0.0)
-                    if body_cov > 0.0005 && fill_srgb[3u64] > 0u8 {
-                        blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], body_cov))
-                    }
-                    if ring_cov > 0.0005 && brd_srgb[3u64] > 0u8 {
-                        blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], scale_u8_cov(brd_srgb[3u64], ring_cov))
-                    }
-                } else if fill_srgb[3u64] > 0u8 {
-                    blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(fill_srgb[3u64], fill_cov))
-                }
-            }
-            px += 1
+        for px in floor_px((rect[0u64] - 1.5) * scale, 0, fb_w)..ceil_px((rect[0u64] + rect[2u64] + 1.5) * scale, 0, fb_w) {
+            let rel_x = (px.to_f32() + 0.5) * inv_scale - cx
+            let d = sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, r4[0u64], r4[1u64], r4[2u64], r4[3u64]), squircle)
+            let (ba, ra) = edge_fill_border_alphas(d, ui.clamp01(0.5 - d * inv_2aa), inv_2aa, has_border, bw, fill_srgb[3u64], brd_srgb[3u64])
+            let idx = row + px.to_u64() * 4u64
+            if ba > 0u8 { blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], ba) }
+            if ra > 0u8 { blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], ra) }
         }
-        py += 1
     }
 }
 
 test "compositor: rounded-rect fast-core and 1D straight-edge paths match brute-force SDF bit-for-bit" {
     let w: u32 = 160u32
     let h: u32 = 120u32
-    let need = w.to_u64() * h.to_u64() * 4u64
-    let no_clip = ui.Rect.zero()
     let no_clips: [ui.engine.ClipRect; 0] = []
     let full_dmg = DamageRect.full(w, h)
-
-    // Test cases: opaque bordered, semi-transparent bordered, borderless, HiDPI 2x, asymmetric radii
-    let cases: Vec<(f32, ui.engine.QuadInst)> = [
-        (1.0, ui.engine.quad(
-            ui.Rect.new(12.0, 14.0, 110.0, 64.0), no_clip, ui.engine.QUAD_RECT, 0u32,
-            10.0, 2.0, ui.Color.srgb(42u8, 128u8, 224u8, 1.0), ui.Color.srgb(240u8, 244u8, 250u8, 1.0),
-            0.0, 0.0, 0.0, 1.0,
-        )),
-        (1.0, ui.engine.quad(
-            ui.Rect.new(18.5, 16.5, 96.0, 58.0), no_clip, ui.engine.QUAD_RECT, 0u32,
-            14.0, 1.5, ui.Color.srgb(220u8, 80u8, 40u8, 0.55), ui.Color.srgb(255u8, 220u8, 80u8, 0.8),
-            0.0, 0.0, 0.0, 1.0,
-        )),
-        (1.0, ui.engine.quad(
-            ui.Rect.new(10.0, 10.0, 120.0, 70.0), no_clip, ui.engine.QUAD_RECT, 0u32,
-            12.0, 0.0, ui.Color.srgb(60u8, 180u8, 120u8, 0.72), ui.Color.clear(),
-            0.0, 0.0, 0.0, 1.0,
-        )),
-        (2.0, ui.engine.quad(
-            ui.Rect.new(6.0, 5.0, 62.0, 44.0), no_clip, ui.engine.QUAD_RECT, 0u32,
-            8.0, 1.0, ui.Color.srgb(90u8, 50u8, 190u8, 0.85), ui.Color.srgb(200u8, 210u8, 255u8, 1.0),
-            0.0, 0.0, 0.0, 1.0,
-        )),
+    let cases: [(f32, ui.engine.QuadInst); 4] = [
+        (1.0, rect_quad(12.0, 14.0, 110.0, 64.0, 0u32, 10.0, 2.0, ui.Color.srgb(42u8, 128u8, 224u8, 1.0), ui.Color.srgb(240u8, 244u8, 250u8, 1.0))),
+        (1.0, rect_quad(18.5, 16.5, 96.0, 58.0, 0u32, 14.0, 1.5, ui.Color.srgb(220u8, 80u8, 40u8, 0.55), ui.Color.srgb(255u8, 220u8, 80u8, 0.8))),
+        (1.0, rect_quad(10.0, 10.0, 120.0, 70.0, 0u32, 12.0, 0.0, ui.Color.srgb(60u8, 180u8, 120u8, 0.72), ui.Color.clear())),
+        (2.0, rect_quad(6.0, 5.0, 62.0, 44.0, 0u32, 8.0, 1.0, ui.Color.srgb(90u8, 50u8, 190u8, 0.85), ui.Color.srgb(200u8, 210u8, 255u8, 1.0))),
     ]
-
     for entry in cases {
-        let sc = entry.0
-        let q = entry.1
-        let fb_fast: Vec<u8> = Vec.filled(need, 0u8)
-        let fb_ref: Vec<u8> = Vec.filled(need, 0u8)
-        // Paint non-uniform background so alpha blending is exercised across every channel
-        fill_solid_rect_fast(mut fb_fast, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), 32u8, 48u8, 64u8, 255u8)
-        fill_solid_rect_fast(mut fb_ref, w.to_i32(), 0, 0, w.to_i32(), h.to_i32(), 32u8, 48u8, 64u8, 255u8)
-
-        draw_quad(mut fb_fast, w.to_i32(), h.to_i32(), sc, full_dmg, q, no_clips)
-        render_rounded_rect_reference(mut fb_ref, w.to_i32(), h.to_i32(), sc, q)
-
+        let fb_fast = make_bg_fb(w, h, 32u8, 48u8, 64u8)
+        let fb_ref = make_bg_fb(w, h, 32u8, 48u8, 64u8)
+        draw_quad(mut fb_fast, w.to_i32(), h.to_i32(), entry.0, full_dmg, entry.1, no_clips)
+        render_rounded_rect_reference(mut fb_ref, w.to_i32(), h.to_i32(), entry.0, entry.1)
         assert fb_fast == fb_ref
     }
+}
+
+priv fn diff_simple(
+    mut t: FrameDamageTracker, w: u32, h: u32, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text_bytes: [u8],
+) -> DamageSet {
+    let empty_t: [ui.engine.TriInst; 0] = []
+    let empty_s: [ui.engine.StrokeInst; 0] = []
+    let empty_i: [ui.engine.ImageInst; 0] = []
+    let empty_c: [ui.engine.ClipRect; 0] = []
+    t.diff_and_update_rects(w, h, 1.0, quads, empty_t, runs, text_bytes, empty_s, empty_i, empty_c)
+}
+
+priv fn render_damaged_simple(
+    mut fb: Vec<u8>, w: u32, h: u32, dmg: DamageSet, quads: [ui.engine.QuadInst], runs: [ui.engine.TextRun], text_bytes: [u8],
+    fonts: font_raster.FaceSet, mut cache: font_raster.GlyphCache,
+) {
+    let empty_t: [ui.engine.TriInst; 0] = []
+    let empty_s: [ui.engine.StrokeInst; 0] = []
+    let empty_i: [ui.engine.ImageInst; 0] = []
+    let empty_c: [ui.engine.ClipRect; 0] = []
+    let uploaded: Map<u64, UploadedImage> = Map.new()
+    render_frame_damaged_rects(mut fb, w, h, 1.0, dmg, quads, empty_t, runs, text_bytes, empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
 }
 
 test "compositor: FrameDamageTracker computes tight dirty-rect bounds and render_frame_damaged matches full render" {
@@ -1116,70 +481,54 @@ test "compositor: FrameDamageTracker computes tight dirty-rect bounds and render
     let card_a = ui.Color.srgb(40u8, 50u8, 70u8, 1.0)
     let card_hover = ui.Color.srgb(70u8, 120u8, 210u8, 1.0)
     let brd = ui.Color.srgb(90u8, 100u8, 120u8, 1.0)
-    let caret_col = ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
-
     let quads: Vec<ui.engine.QuadInst> = [
-        ui.engine.quad(ui.Rect.new(0.0, 0.0, 320.0, 200.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bg, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0),
-        ui.engine.quad(ui.Rect.new(16.0, 20.0, 100.0, 60.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
-        ui.engine.quad(ui.Rect.new(180.0, 110.0, 110.0, 65.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
+        rect_quad(0.0, 0.0, 320.0, 200.0, 0u32, 0.0, 0.0, bg, ui.Color.clear()),
+        rect_quad(16.0, 20.0, 100.0, 60.0, 0u32, 8.0, 1.0, card_a, brd),
+        rect_quad(180.0, 110.0, 110.0, 65.0, 0u32, 8.0, 1.0, card_a, brd),
     ]
     let text_bytes = std.bytes.of_str("Hello Caret")
     let runs: Vec<ui.engine.TextRun> = [
         ui.engine.text_run(ui.Rect.new(24.0, 36.0, 84.0, 22.0), no_clip, 0u32, 5u32, 14.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 240u8, 255u8),
         ui.engine.text_run(ui.Rect.new(190.0, 128.0, 90.0, 22.0), no_clip, 6u32, 5u32, 14.0, ui.FACE_REGULAR, 0u8, 240u8, 240u8, 240u8, 255u8),
     ]
-    let no_tris: [ui.engine.TriInst; 0] = []
-    let no_strokes: [ui.engine.StrokeInst; 0] = []
-    let no_imgs: [ui.engine.ImageInst; 0] = []
-    let no_clips: [ui.engine.ClipRect; 0] = []
-    let uploaded: Map<u64, UploadedImage> = Map.new()
     let fonts = font_raster.FaceSet.new()
     let cache = font_raster.GlyphCache.new()
     let tracker = FrameDamageTracker.new()
+    let empty_t: [ui.engine.TriInst; 0] = []
+    let empty_s: [ui.engine.StrokeInst; 0] = []
+    let empty_i: [ui.engine.ImageInst; 0] = []
+    let empty_c: [ui.engine.ClipRect; 0] = []
+    let uploaded: Map<u64, UploadedImage> = Map.new()
 
-    // 1. Initial frame -> full viewport damage
-    let dmg_init = tracker.diff_and_update(w, h, 1.0, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
+    let dmg_init = tracker.diff_and_update(w, h, 1.0, quads.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c)
     assert dmg_init == DamageRect.full(w, h)
-
     let fb_inc: Vec<u8> = []
-    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_init, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_init, quads.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
+    assert tracker.diff_and_update(w, h, 1.0, quads.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c).is_empty()
 
-    // 2. Identical frame -> empty damage!
-    let dmg_idle = tracker.diff_and_update(w, h, 1.0, quads.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
-    assert dmg_idle.is_empty()
-
-    // 3. Hover state change on card #2 only -> tight damage box around (180..290, 110..175)
     let quads_hover = quads.clone()
-    quads_hover[2u64] = ui.engine.quad(ui.Rect.new(180.0, 110.0, 110.0, 65.0), no_clip, ui.engine.QUAD_RECT, 0u32, 8.0, 1.0, card_hover, brd, 0.0, 0.0, 0.0, 1.0)
-    let dmg_hover = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
-    assert !dmg_hover.is_empty()
-    assert dmg_hover.x >= 175 && dmg_hover.y >= 105
-    assert dmg_hover.w <= 120 && dmg_hover.h <= 75
-
-    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_hover, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    quads_hover[2u64] = rect_quad(180.0, 110.0, 110.0, 65.0, 0u32, 8.0, 1.0, card_hover, brd)
+    let dmg_hover = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c)
+    assert !dmg_hover.is_empty() && dmg_hover.x >= 175 && dmg_hover.y >= 105 && dmg_hover.w <= 120 && dmg_hover.h <= 75
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_hover, quads_hover.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
     let fb_full_hover: Vec<u8> = []
-    render_frame(mut fb_full_hover, w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    render_quads_runs(mut fb_full_hover, w, h, quads_hover.view_of(), runs.view_of(), text_bytes.view_of(), fonts, mut cache)
     assert fb_inc == fb_full_hover
 
-    // 4. Caret appears (extra 2x16 quad at (70, 38)) -> tiny damage rect around caret only!
     let quads_caret = quads_hover.clone()
-    quads_caret.push(ui.engine.quad(ui.Rect.new(70.0, 38.0, 2.0, 16.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, caret_col, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0))
-    let dmg_caret = tracker.diff_and_update(w, h, 1.0, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
-    assert !dmg_caret.is_empty()
-    assert dmg_caret.x >= 65 && dmg_caret.y >= 34 && dmg_caret.w <= 12 && dmg_caret.h <= 26
-
-    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_caret, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    quads_caret.push(rect_quad(70.0, 38.0, 2.0, 16.0, 0u32, 0.0, 0.0, ui.Color.srgb(255u8, 255u8, 255u8, 1.0), ui.Color.clear()))
+    let dmg_caret = tracker.diff_and_update(w, h, 1.0, quads_caret.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c)
+    assert !dmg_caret.is_empty() && dmg_caret.x >= 65 && dmg_caret.y >= 34 && dmg_caret.w <= 12 && dmg_caret.h <= 26
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_caret, quads_caret.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
     let fb_full_caret: Vec<u8> = []
-    render_frame(mut fb_full_caret, w, h, 1.0, quads_caret.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    render_quads_runs(mut fb_full_caret, w, h, quads_caret.view_of(), runs.view_of(), text_bytes.view_of(), fonts, mut cache)
     assert fb_inc == fb_full_caret
 
-    // 5. Caret disappears -> same tiny damage rect restores background cleanly!
-    let dmg_caret_off = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips)
-    assert dmg_caret_off == dmg_caret
-    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_caret_off, quads_hover.view_of(), no_tris, runs.view_of(), text_bytes.view_of(), no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache)
+    let dmg_off = tracker.diff_and_update(w, h, 1.0, quads_hover.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c)
+    assert dmg_off == dmg_caret
+    render_frame_damaged(mut fb_inc, w, h, 1.0, dmg_off, quads_hover.view_of(), empty_t, runs.view_of(), text_bytes.view_of(), empty_s, empty_i, empty_c, uploaded, fonts, mut cache)
     assert fb_inc == fb_full_hover
 
-    // 6. C FFI null-handle safety for wlshm_present_damaged
     provide { WaylandShm } {
         let empty_b: [u8; 0] = []
         assert WaylandShm.present_damaged(0u64, empty_b, 0u32, 0u32, 0, 0, 0, 0) == 0u64
@@ -1189,97 +538,55 @@ test "compositor: FrameDamageTracker computes tight dirty-rect bounds and render
 test "compositor: FrameDamageTracker tracks disjoint multi-rect damage avoiding full-screen union" {
     let w: u32 = 480u32
     let h: u32 = 300u32
-    let no_clip = ui.Rect.zero()
-    let no_clips: [ui.engine.ClipRect; 0] = []
-    let no_tris: [ui.engine.TriInst; 0] = []
-    let no_strokes: [ui.engine.StrokeInst; 0] = []
-    let no_imgs: [ui.engine.ImageInst; 0] = []
     let no_runs: [ui.engine.TextRun; 0] = []
     let no_text: [u8; 0] = []
-    let uploaded: Map<u64, UploadedImage> = Map.new()
     let fonts = font_raster.FaceSet.new()
     let cache = font_raster.GlyphCache.new()
-
-    let bg = ui.Color.srgb(16u8, 20u8, 28u8, 1.0)
     let card_a = ui.Color.srgb(40u8, 50u8, 70u8, 1.0)
     let card_hover = ui.Color.srgb(70u8, 120u8, 210u8, 1.0)
     let brd = ui.Color.srgb(90u8, 100u8, 120u8, 1.0)
     let quads: Vec<ui.engine.QuadInst> = [
-        ui.engine.quad(ui.Rect.new(0.0, 0.0, 480.0, 300.0), no_clip, ui.engine.QUAD_RECT, 0u32, 0.0, 0.0, bg, ui.Color.clear(), 0.0, 0.0, 0.0, 1.0),
-        ui.engine.quad(ui.Rect.new(12.0, 12.0, 40.0, 24.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
-        ui.engine.quad(ui.Rect.new(410.0, 240.0, 48.0, 28.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 1.0, card_a, brd, 0.0, 0.0, 0.0, 1.0),
+        rect_quad(0.0, 0.0, 480.0, 300.0, 0u32, 0.0, 0.0, ui.Color.srgb(16u8, 20u8, 28u8, 1.0), ui.Color.clear()),
+        rect_quad(12.0, 12.0, 40.0, 24.0, 0u32, 4.0, 1.0, card_a, brd),
+        rect_quad(410.0, 240.0, 48.0, 28.0, 0u32, 4.0, 1.0, card_a, brd),
     ]
     let tracker = FrameDamageTracker.new()
-    let initial = tracker.diff_and_update_rects(
-        w, h, 1.0, quads.view_of(), no_tris, no_runs, no_text, no_strokes, no_imgs, no_clips,
-    )
-    assert initial.count == 1u32
-    assert initial.union_rect() == DamageRect.full(w, h)
-
+    let initial = diff_simple(mut tracker, w, h, quads.view_of(), no_runs, no_text)
+    assert initial.count == 1u32 && initial.union_rect() == DamageRect.full(w, h)
     let fb_inc: Vec<u8> = []
-    render_frame_damaged_rects(
-        mut fb_inc, w, h, 1.0, initial, quads.view_of(), no_tris, no_runs, no_text,
-        no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache,
-    )
     let fb_full: Vec<u8> = []
-    render_frame(
-        mut fb_full, w, h, 1.0, quads.view_of(), no_tris, no_runs, no_text,
-        no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache,
-    )
+    render_damaged_simple(mut fb_inc, w, h, initial, quads.view_of(), no_runs, no_text, fonts, mut cache)
+    render_quads_runs(mut fb_full, w, h, quads.view_of(), no_runs, no_text, fonts, mut cache)
     assert fb_inc == fb_full
 
-    // Update two small widgets in opposite corners in the same frame: stay two tight rects,
-    // never a full-screen bounding union.
     let quads_changed = quads.clone()
-    quads_changed[1u64] = ui.engine.quad(ui.Rect.new(12.0, 12.0, 40.0, 24.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 1.0, card_hover, brd, 0.0, 0.0, 0.0, 1.0)
-    quads_changed[2u64] = ui.engine.quad(ui.Rect.new(410.0, 240.0, 48.0, 28.0), no_clip, ui.engine.QUAD_RECT, 0u32, 4.0, 1.0, card_hover, brd, 0.0, 0.0, 0.0, 1.0)
-    let dmg = tracker.diff_and_update_rects(
-        w, h, 1.0, quads_changed.view_of(), no_tris, no_runs, no_text, no_strokes, no_imgs, no_clips,
-    )
-    assert dmg.count == 2u32
-    for i in 0u64..dmg.count.to_u64() {
-        assert dmg.rects[i].w <= 64 && dmg.rects[i].h <= 48
-    }
-    let union = dmg.union_rect()
-    assert union.w > 300 && union.h > 150
-    assert dmg.rects[0u64].w < union.w && dmg.rects[1u64].w < union.w
-    assert tracker.rects().count == 2u32
+    quads_changed[1u64] = rect_quad(12.0, 12.0, 40.0, 24.0, 0u32, 4.0, 1.0, card_hover, brd)
+    quads_changed[2u64] = rect_quad(410.0, 240.0, 48.0, 28.0, 0u32, 4.0, 1.0, card_hover, brd)
+    let dmg = diff_simple(mut tracker, w, h, quads_changed.view_of(), no_runs, no_text)
+    assert dmg.count == 2u32 && tracker.rects().count == 2u32
+    for i in 0u64..dmg.count.to_u64() { assert dmg.rects[i].w <= 64 && dmg.rects[i].h <= 48 }
+    let u = dmg.union_rect()
+    assert u.w > 300 && u.h > 150 && dmg.rects[0u64].w < u.w && dmg.rects[1u64].w < u.w
 
-    render_frame_damaged_rects(
-        mut fb_inc, w, h, 1.0, dmg, quads_changed.view_of(), no_tris, no_runs, no_text,
-        no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache,
-    )
-    render_frame(
-        mut fb_full, w, h, 1.0, quads_changed.view_of(), no_tris, no_runs, no_text,
-        no_strokes, no_imgs, no_clips, uploaded, fonts, mut cache,
-    )
+    render_damaged_simple(mut fb_inc, w, h, dmg, quads_changed.view_of(), no_runs, no_text, fonts, mut cache)
+    render_quads_runs(mut fb_full, w, h, quads_changed.view_of(), no_runs, no_text, fonts, mut cache)
     assert fb_inc == fb_full
 
-    // Identical follow-up frame produces zero rects.
-    let idle = tracker.diff_and_update_rects(
-        w, h, 1.0, quads_changed.view_of(), no_tris, no_runs, no_text, no_strokes, no_imgs, no_clips,
-    )
-    assert idle.is_empty()
-    assert idle.union_rect().is_empty()
+    let idle = diff_simple(mut tracker, w, h, quads_changed.view_of(), no_runs, no_text)
+    assert idle.is_empty() && idle.union_rect().is_empty()
 
-    // Overlapping rects merge into one; beyond 16 rects the closest pair is merged so every pixel stays covered.
     let merged = DamageSet.empty()
     merged.add(DamageRect { x: 10, y: 10, w: 5, h: 5 })
     merged.add(DamageRect { x: 12, y: 12, w: 5, h: 5 })
-    assert merged.count == 1u32
-    assert merged.union_rect() == DamageRect { x: 10, y: 10, w: 7, h: 7 }
+    assert merged.count == 1u32 && merged.union_rect() == DamageRect { x: 10, y: 10, w: 7, h: 7 }
 
     let capped = DamageSet.empty()
     for i in 0u64..20u64 {
-        let rx = ((i * 37u64) % 900u64).to_i32() + 10
-        let ry = ((i * 53u64) % 700u64).to_i32() + 40
-        capped.add(DamageRect { x: rx, y: ry, w: 4, h: 4 })
+        capped.add(DamageRect { x: ((i * 37u64) % 900u64).to_i32() + 10, y: ((i * 53u64) % 700u64).to_i32() + 40, w: 4, h: 4 })
     }
     assert capped.count == 16u32
     for i in 0u64..20u64 {
-        let rx = ((i * 37u64) % 900u64).to_i32() + 10
-        let ry = ((i * 53u64) % 700u64).to_i32() + 40
-        assert point_in_damage_set(capped, rx + 2, ry + 2)
+        assert point_in_damage_set(capped, ((i * 37u64) % 900u64).to_i32() + 12, ((i * 53u64) % 700u64).to_i32() + 42)
     }
 }
 
@@ -1288,53 +595,24 @@ test "compositor: SIMD glyph alpha blit matches scalar reference bit-for-bit" {
     let fh: u32 = 4u32
     let gw: u32 = 67u32
     let gh: u32 = 3u32
-    let total = gw.to_u64() * gh.to_u64()
-    let alpha: Vec<u8> = Vec.with_capacity(total)
-    let i: u64 = 0u64
-    while i < total {
-        let v = if i % 13u64 == 0u64 {
-            0u8
-        } else if i % 19u64 == 0u64 {
-            255u8
-        } else {
-            ((i * 29u64 + 7u64) % 256u64).to_u8()
-        }
-        alpha.push(v)
-        i += 1u64
+    let alpha: Vec<u8> = Vec.with_capacity(gw.to_u64() * gh.to_u64())
+    for i in 0u64..(gw.to_u64() * gh.to_u64()) {
+        alpha.push(if i % 13u64 == 0u64 { 0u8 } else if i % 19u64 == 0u64 { 255u8 } else { ((i * 29u64 + 7u64) % 256u64).to_u8() })
     }
-    let rg = font_raster.RasterGlyph {
-        width: gw
-        height: gh
-        bearing_x: 0
-        bearing_y: 0
-        alpha: move alpha
-    }
+    let rg = font_raster.RasterGlyph { width: gw, height: gh, bearing_x: 0, bearing_y: 0, alpha: move alpha }
     let need = fw.to_u64() * fh.to_u64() * 4u64
     let clip = clip_full(fw.to_i32(), fh.to_i32(), 1.0)
-    let bases: [u32; 4] = [255u32, 200u32, 77u32, 1u32]
-    for base in bases {
+    for base in [255u32, 200u32, 77u32, 1u32] {
         let bg: Vec<u8> = Vec.filled(need, 0u8)
-        let k: u64 = 0u64
-        while k < need {
-            bg[k] = ((k * 73u64 + 19u64) % 251u64).to_u8()
-            k += 1u64
-        }
+        for k in 0u64..need { bg[k] = ((k * 73u64 + 19u64) % 251u64).to_u8() }
         let fb_simd = bg.clone()
         let fb_ref = bg.clone()
-        let rgba: [u8; 4] = [230u8, 120u8, 40u8, base.to_u8()]
-        blit_raster_glyph(mut fb_simd, fw.to_i32(), 1.0, clip, rg, 3.0, 2.0, 1, 0.0, 0.0, rgba)
-
-        // Scalar reference walk at the same glyph origin (gx0 = 3, gy0 = 1).
+        blit_raster_glyph(mut fb_simd, fw.to_i32(), 1.0, clip, rg, 3.0, 2.0, 1, 0.0, 0.0, [230u8, 120u8, 40u8, base.to_u8()])
         let stride = fw.to_u64() * 4u64
-        let g_stride = gw.to_u64()
-        let j: u32 = 0u32
-        while j < gh {
-            let py = (1 + j.to_i32()).to_u64()
-            let row_start = py * stride + 3u64 * 4u64
-            let dst_row = fb_ref.slice_mut(row_start, row_start + gw.to_u64() * 4u64)
-            let arow = rg.alpha.view_of()[j.to_u64() * g_stride..(j.to_u64() + 1u64) * g_stride]
-            blend_glyph_row_scalar_ref(mut dst_row, arow, 230u8, 120u8, 40u8, base)
-            j += 1u32
+        for j in 0u32..gh {
+            let row_start = (1u64 + j.to_u64()) * stride + 12u64
+            let arow = rg.alpha.view_of()[j.to_u64() * gw.to_u64()..(j.to_u64() + 1u64) * gw.to_u64()]
+            blend_glyph_row_scalar_ref(mut fb_ref.slice_mut(row_start, row_start + gw.to_u64() * 4u64), arow, 230u8, 120u8, 40u8, base)
         }
         assert fb_simd == fb_ref
     }
