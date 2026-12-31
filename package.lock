@@ -35,10 +35,11 @@ Lock {
     }
     LockedDep {
       name: "font_raster"
-      url: "https://github.com/adonm/blood-font-raster.git"
-      version: "0.2.0"
-      commit: "62ff06e7db3fa443aad662331cdb4c41d25dc2e3"
-      hash: "blake3:7279e5594cf7ac44637260dc2c35487f7b30c4d85342fb51253f31912cf636b7"
+      url: "https://github.com/adonm/blood-font.git"
+      version: "0.2.5"
+      commit: "a3789ff861ced723197af52d657332a91c1d1575"
+      hash: "blake3:7e27d5dd6bec8e9e568478e864723ad21b82519da3c1b5af9bc2b0522c1bef21"
+      path: "pkg/font_raster"
       deps: ["shape", "woff"]
     }
     LockedDep {
@@ -122,10 +123,11 @@ Lock {
     }
     LockedDep {
       name: "woff"
-      url: "https://github.com/adonm/blood-woff.git"
-      version: "0.1.0"
-      commit: "8d6b976e19551f24504da0d892c383603df3ffe5"
-      hash: "blake3:589542294af6a1917f92f8f70adc2ae62be0749270727b3de9a37180f562f4cd"
+      url: "https://github.com/adonm/blood-font.git"
+      version: "0.1.3"
+      commit: "a3789ff861ced723197af52d657332a91c1d1575"
+      hash: "blake3:21f66b066e015c8f12b625de5adc3145d6c95ac54f530f7130504e9cef68bb2a"
+      path: "pkg/woff"
       deps: ["brotli"]
     }
   ]

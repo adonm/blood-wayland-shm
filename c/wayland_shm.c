@@ -94,7 +94,9 @@ static inline double wlshm_fixed_to_double(wl_fixed_t f) {
 #define WLSHM_WL_SURFACE_DESTROY              0u
 #define WLSHM_WL_SURFACE_ATTACH               1u
 #define WLSHM_WL_SURFACE_DAMAGE               2u
+#define WLSHM_WL_SURFACE_FRAME                3u
 #define WLSHM_WL_SURFACE_COMMIT               6u
+#define WLSHM_WL_SURFACE_SET_BUFFER_SCALE     8u
 #define WLSHM_WL_SURFACE_DAMAGE_BUFFER        9u
 #define WLSHM_WL_SEAT_GET_POINTER             0u
 #define WLSHM_WL_SEAT_GET_KEYBOARD            1u
@@ -303,6 +305,7 @@ typedef struct WlApi {
     const struct wl_interface *pointer_iface;
     const struct wl_interface *keyboard_iface;
     const struct wl_interface *output_iface;
+    const struct wl_interface *callback_iface;
 } WlApi;
 
 typedef struct XkbApi {
@@ -537,6 +540,7 @@ static bool load_wl_symbols(void *lib) {
     REQ_DATA(pointer_iface, "wl_pointer_interface");
     REQ_DATA(keyboard_iface, "wl_keyboard_interface");
     REQ_DATA(output_iface, "wl_output_interface");
+    REQ_DATA(callback_iface, "wl_callback_interface");
 
 #undef REQ_FN
 #undef REQ_DATA
@@ -597,6 +601,7 @@ static void load_libs_once(void) {
 #define WLSHM_INBOX_CAP   256u
 #define WLSHM_SHM_SLOTS   3u
 #define WLSHM_CLIP_MAX    (4u * 1024u * 1024u)
+#define WLSHM_MAX_DAMAGE_RECTS 16u
 
 typedef struct WlShmSlot {
     struct wl_buffer *buf;
@@ -668,6 +673,11 @@ typedef struct WlWindow {
     int32_t  out_h_px;
     int32_t  out_scale;
     bool     has_output;
+
+    int32_t             buffer_scale;
+    int32_t             applied_buffer_scale;
+    struct wl_callback *frame_cb;
+    bool                frame_ready;
 
     char     title[256];
 
@@ -870,6 +880,36 @@ static void wl_surf_damage_buffer(struct wl_surface *surf, int32_t x, int32_t y,
         w,
         h
     );
+}
+
+static void wl_surf_set_buffer_scale(struct wl_surface *surf, int32_t scale) {
+    if (!surf || scale < 1) return;
+    if (g_wl.proxy_get_version((struct wl_proxy *)surf) < 3u) return;
+    g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)surf,
+        WLSHM_WL_SURFACE_SET_BUFFER_SCALE,
+        NULL,
+        g_wl.proxy_get_version((struct wl_proxy *)surf),
+        0u,
+        scale
+    );
+}
+
+static struct wl_callback *wl_surf_frame(struct wl_surface *surf) {
+    if (!surf || !g_wl.callback_iface) return NULL;
+    return (struct wl_callback *)g_wl.proxy_marshal_flags(
+        (struct wl_proxy *)surf,
+        WLSHM_WL_SURFACE_FRAME,
+        g_wl.callback_iface,
+        1u,
+        0u,
+        NULL
+    );
+}
+
+static void wl_callback_destroy(struct wl_callback *cb) {
+    if (!cb) return;
+    g_wl.proxy_destroy((struct wl_proxy *)cb);
 }
 
 static void wl_surf_commit(struct wl_surface *surf) {
@@ -1251,6 +1291,20 @@ typedef struct {
     void (*release)(void *, struct wl_buffer *);
 } WlShmBufferListener;
 static const WlShmBufferListener g_buf_listener = { .release = on_buffer_release };
+
+static void on_frame_done(void *data, struct wl_callback *cb, uint32_t t_ms) {
+    (void)t_ms;
+    WlWindow *w = (WlWindow *)data;
+    if (w && w->frame_cb == cb) {
+        w->frame_cb = NULL;
+        w->frame_ready = true;
+    }
+    wl_callback_destroy(cb);
+}
+typedef struct {
+    void (*done)(void *, struct wl_callback *, uint32_t);
+} WlShmCallbackListener;
+static const WlShmCallbackListener g_frame_listener = { .done = on_frame_done };
 
 static void on_kbd_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, int32_t fd, uint32_t size) {
     (void)k;
@@ -1849,6 +1903,7 @@ static bool shm_slot_ensure(WlWindow *w, WlShmSlot *slot, uint32_t width, uint32
 static void destroy_window(WlWindow *w) {
     if (!w) return;
     w->last_slot = NULL;
+    if (w->frame_cb) { wl_callback_destroy(w->frame_cb); w->frame_cb = NULL; }
     for (uint32_t i = 0u; i < WLSHM_SHM_SLOTS; i++) shm_slot_free(&w->slots[i]);
     if (w->deco) { zxdg_deco_destroy(w->deco); w->deco = NULL; }
     if (w->xdg_top) { xdg_top_destroy(w->xdg_top); w->xdg_top = NULL; }
@@ -1983,6 +2038,10 @@ uint64_t wlshm_open(uint64_t w_in, uint64_t h_in, const uint8_t *title, size_t t
     w->rep_rate = 25;
     w->rep_delay_ms = 400;
     w->out_scale = 1;
+    w->buffer_scale = 1;
+    w->applied_buffer_scale = 1;
+    w->frame_cb = NULL;
+    w->frame_ready = true;
     w->is_panel = (flags & WLSHM_WINDOW_KIND_MASK) != 0uLL;
     w->visible = (flags & WLSHM_WINDOW_START_HIDDEN) == 0uLL;
 
@@ -2105,16 +2164,14 @@ uint64_t wlshm_close(uint64_t handle) {
     return 0uLL;
 }
 
-static uint64_t wlshm_present_impl(
+static uint64_t wlshm_present_rects_impl(
     uint64_t handle,
     const uint8_t *bgra,
     size_t bgra_len,
     uint32_t width,
     uint32_t height,
-    int32_t dmg_x,
-    int32_t dmg_y,
-    int32_t dmg_w,
-    int32_t dmg_h,
+    const int32_t *rects,
+    size_t rect_count,
     bool partial
 ) {
     WlWindow *w = lookup_window(handle);
@@ -2133,27 +2190,37 @@ static uint64_t wlshm_present_impl(
 
     int32_t iw = (int32_t)width;
     int32_t ih = (int32_t)height;
-    int32_t dx = 0;
-    int32_t dy = 0;
-    int32_t dw = iw;
-    int32_t dh = ih;
-    if (partial) {
-        if (dmg_w <= 0 || dmg_h <= 0) {
-            return 1uLL;
+    int32_t clipped[WLSHM_MAX_DAMAGE_RECTS][4];
+    size_t nrects = 0u;
+    if (!partial) {
+        clipped[0][0] = 0;
+        clipped[0][1] = 0;
+        clipped[0][2] = iw;
+        clipped[0][3] = ih;
+        nrects = 1u;
+    } else {
+        if (!rects || rect_count == 0u) return 1uLL;
+        size_t lim = rect_count < WLSHM_MAX_DAMAGE_RECTS ? rect_count : WLSHM_MAX_DAMAGE_RECTS;
+        for (size_t i = 0u; i < lim; i++) {
+            int32_t dx = rects[i * 4u + 0u];
+            int32_t dy = rects[i * 4u + 1u];
+            int32_t dw = rects[i * 4u + 2u];
+            int32_t dh = rects[i * 4u + 3u];
+            if (dw <= 0 || dh <= 0) continue;
+            int32_t x0 = dx < 0 ? 0 : (dx > iw ? iw : dx);
+            int32_t y0 = dy < 0 ? 0 : (dy > ih ? ih : dy);
+            int64_t rx1 = (int64_t)dx + (int64_t)dw;
+            int64_t ry1 = (int64_t)dy + (int64_t)dh;
+            int32_t x1 = rx1 < (int64_t)x0 ? x0 : (rx1 > (int64_t)iw ? iw : (int32_t)rx1);
+            int32_t y1 = ry1 < (int64_t)y0 ? y0 : (ry1 > (int64_t)ih ? ih : (int32_t)ry1);
+            if (x1 <= x0 || y1 <= y0) continue;
+            clipped[nrects][0] = x0;
+            clipped[nrects][1] = y0;
+            clipped[nrects][2] = x1 - x0;
+            clipped[nrects][3] = y1 - y0;
+            nrects += 1u;
         }
-        int32_t x0 = dmg_x < 0 ? 0 : (dmg_x > iw ? iw : dmg_x);
-        int32_t y0 = dmg_y < 0 ? 0 : (dmg_y > ih ? ih : dmg_y);
-        int64_t rx1 = (int64_t)dmg_x + (int64_t)dmg_w;
-        int64_t ry1 = (int64_t)dmg_y + (int64_t)dmg_h;
-        int32_t x1 = rx1 < (int64_t)x0 ? x0 : (rx1 > (int64_t)iw ? iw : (int32_t)rx1);
-        int32_t y1 = ry1 < (int64_t)y0 ? y0 : (ry1 > (int64_t)ih ? ih : (int32_t)ry1);
-        dx = x0;
-        dy = y0;
-        dw = x1 - x0;
-        dh = y1 - y0;
-        if (dw <= 0 || dh <= 0) {
-            return 1uLL;
-        }
+        if (nrects == 0u) return 1uLL;
     }
 
     WlShmSlot *chosen = NULL;
@@ -2194,12 +2261,18 @@ static uint64_t wlshm_present_impl(
                          chosen->data != NULL && chosen->w == width && chosen->h == height);
     if (!shm_slot_ensure(w, chosen, width, height)) return 0uLL;
 
-    if (partial && same_backing && (dx > 0 || dy > 0 || dw < iw || dh < ih)) {
-        size_t row_bytes = (size_t)dw * 4u;
-        size_t x_off = (size_t)dx * 4u;
-        for (int32_t y = dy; y < dy + dh; y++) {
-            size_t off = (size_t)y * stride + x_off;
-            memcpy(chosen->data + off, bgra + off, row_bytes);
+    if (partial && same_backing) {
+        for (size_t ri = 0u; ri < nrects; ri++) {
+            int32_t dx = clipped[ri][0];
+            int32_t dy = clipped[ri][1];
+            int32_t dw = clipped[ri][2];
+            int32_t dh = clipped[ri][3];
+            size_t row_bytes = (size_t)dw * 4u;
+            size_t x_off = (size_t)dx * 4u;
+            for (int32_t y = dy; y < dy + dh; y++) {
+                size_t off = (size_t)y * stride + x_off;
+                memcpy(chosen->data + off, bgra + off, row_bytes);
+            }
         }
     } else {
         memcpy(chosen->data, bgra, want);
@@ -2207,11 +2280,26 @@ static uint64_t wlshm_present_impl(
     chosen->busy = true;
     w->last_slot = chosen;
 
+    if (w->buffer_scale != w->applied_buffer_scale &&
+        g_wl.proxy_get_version((struct wl_proxy *)w->surf) >= 3u) {
+        wl_surf_set_buffer_scale(w->surf, w->buffer_scale);
+        w->applied_buffer_scale = w->buffer_scale;
+    }
     wl_surf_attach(w->surf, chosen->buf, 0, 0);
-    if (w->comp_ver >= 4u) {
-        wl_surf_damage_buffer(w->surf, dx, dy, dw, dh);
-    } else {
-        wl_surf_damage(w->surf, dx, dy, dw, dh);
+    for (size_t ri = 0u; ri < nrects; ri++) {
+        if (w->comp_ver >= 4u) {
+            wl_surf_damage_buffer(w->surf, clipped[ri][0], clipped[ri][1], clipped[ri][2], clipped[ri][3]);
+        } else {
+            wl_surf_damage(w->surf, clipped[ri][0], clipped[ri][1], clipped[ri][2], clipped[ri][3]);
+        }
+    }
+    if (!w->frame_cb) {
+        struct wl_callback *cb = wl_surf_frame(w->surf);
+        if (cb) {
+            w->frame_cb = cb;
+            w->frame_ready = false;
+            g_wl.proxy_add_listener((struct wl_proxy *)cb, (void (**)(void))&g_frame_listener, w);
+        }
     }
     wl_surf_commit(w->surf);
     if (g_wl.display_flush(w->dpy) < 0 && errno != EAGAIN) {
@@ -2222,7 +2310,7 @@ static uint64_t wlshm_present_impl(
 }
 
 uint64_t wlshm_present(uint64_t handle, const uint8_t *bgra, size_t bgra_len, uint32_t width, uint32_t height) {
-    return wlshm_present_impl(handle, bgra, bgra_len, width, height, 0, 0, (int32_t)width, (int32_t)height, false);
+    return wlshm_present_rects_impl(handle, bgra, bgra_len, width, height, NULL, 0u, false);
 }
 
 uint64_t wlshm_present_damaged(
@@ -2236,7 +2324,22 @@ uint64_t wlshm_present_damaged(
     int32_t dw,
     int32_t dh
 ) {
-    return wlshm_present_impl(handle, bgra, bgra_len, width, height, dx, dy, dw, dh, true);
+    int32_t rect[4] = { dx, dy, dw, dh };
+    return wlshm_present_rects_impl(handle, bgra, bgra_len, width, height, rect, 1u, true);
+}
+
+uint64_t wlshm_present_damaged_multi(
+    uint64_t handle,
+    const uint8_t *bgra,
+    size_t bgra_len,
+    uint32_t width,
+    uint32_t height,
+    const int32_t *rects,
+    size_t rects_len,
+    size_t rect_count
+) {
+    (void)rects_len;
+    return wlshm_present_rects_impl(handle, bgra, bgra_len, width, height, rects, rect_count, true);
 }
 
 uint64_t wlshm_poll(uint64_t handle, uint64_t wait_ms, WlShmHostEvent *ev_buf, size_t ev_cap) {
@@ -2430,6 +2533,37 @@ uint64_t wlshm_get_output_metrics(uint64_t handle, float *out_vals, size_t out_c
     out_vals[3] = (float)w->out_h_px / sc;
     out_vals[4] = sc;
     return 1uLL;
+}
+
+uint64_t wlshm_get_output_scale(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w) return 0uLL;
+    return (uint64_t)(w->out_scale > 0 ? w->out_scale : 1);
+}
+
+uint64_t wlshm_set_buffer_scale(uint64_t handle, int32_t scale) {
+    WlWindow *w = lookup_window(handle);
+    if (!w || scale < 1 || scale > 8) return 0uLL;
+    w->buffer_scale = scale;
+    if (w->surf && g_wl.proxy_get_version((struct wl_proxy *)w->surf) >= 3u) {
+        if (!(scale == 1 && w->applied_buffer_scale == 1)) {
+            wl_surf_set_buffer_scale(w->surf, scale);
+        }
+        w->applied_buffer_scale = scale;
+    }
+    return 1uLL;
+}
+
+uint64_t wlshm_get_buffer_scale(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w) return 0uLL;
+    return (uint64_t)(w->buffer_scale > 0 ? w->buffer_scale : 1);
+}
+
+uint64_t wlshm_frame_ready(uint64_t handle) {
+    WlWindow *w = lookup_window(handle);
+    if (!w) return 0uLL;
+    return (!w->frame_cb || w->frame_ready) ? 1uLL : 0uLL;
 }
 
 uint64_t wlshm_clipboard_write(uint64_t handle, const uint8_t *text, size_t len) {

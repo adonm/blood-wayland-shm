@@ -17,6 +17,7 @@ pub extern service WaylandShm {
     fn close(handle: u64) -> u64 = "wlshm_close"
     fn present(handle: u64, bgra: [u8], w: u32, h: u32) -> u64 = "wlshm_present"
     fn present_damaged(handle: u64, bgra: [u8], w: u32, h: u32, dx: i32, dy: i32, dw: i32, dh: i32) -> u64 = "wlshm_present_damaged"
+    fn present_damaged_multi(handle: u64, bgra: [u8], w: u32, h: u32, rects: [i32], rect_count: u64) -> u64 = "wlshm_present_damaged_multi"
     fn poll(handle: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 = "wlshm_poll"
     fn post_event(handle: u64, kind: u32, mods: u32, a: i32, b: i32) -> u64 = "wlshm_post_event"
     fn set_title(handle: u64, title: [u8]) -> u64 = "wlshm_set_title"
@@ -30,6 +31,10 @@ pub extern service WaylandShm {
     fn set_visible(handle: u64, visible: u64) -> u64 = "wlshm_set_visible"
     fn get_size(handle: u64) -> u64 = "wlshm_get_size"
     fn get_output_metrics(handle: u64, mut out: [f32]) -> u64 = "wlshm_get_output_metrics"
+    fn get_output_scale(handle: u64) -> u64 = "wlshm_get_output_scale"
+    fn set_buffer_scale(handle: u64, scale: i32) -> u64 = "wlshm_set_buffer_scale"
+    fn get_buffer_scale(handle: u64) -> u64 = "wlshm_get_buffer_scale"
+    fn frame_ready(handle: u64) -> u64 = "wlshm_frame_ready"
     fn now_ns() -> u64 = "wlshm_now_ns"
     fn wait_ms(wait_ms: u64) = "wlshm_wait_ms"
     fn clipboard_write(handle: u64, text: [u8]) -> u64 = "wlshm_clipboard_write"
@@ -277,14 +282,19 @@ priv fn font_text_glyph_metrics(t: FontText, face: u8, size_pt: f32, w: f32, lin
     }
 }
 
+priv fn clamp_text_range(n: u64, at: u32, len: u32) -> (u64, u64) {
+    let lo = if at.to_u64() <= n { at.to_u64() } else { n }
+    let raw_hi = lo + len.to_u64()
+    let hi = if raw_hi <= n { raw_hi } else { n }
+    (lo, hi)
+}
+
 impl ui.engine.TextSystem for FontText {
     @budget(max_heap_allocs: 0)
     fn line(t: FontText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32) -> ui.engine.GlyphMetrics {
         let size_pt = font.effective_pt()
         let n = bytes.len()
-        let lo = if at.to_u64() <= n { at.to_u64() } else { n }
-        let raw_hi = lo + len.to_u64()
-        let hi = if raw_hi <= n { raw_hi } else { n }
+        let (lo, hi) = clamp_text_range(n, at, len)
         let w: f32 = 0.0
         let i = lo
         let slice = bytes.view_of()
@@ -301,9 +311,7 @@ impl ui.engine.TextSystem for FontText {
     fn wrap(t: FontText, font: ui.Font, bytes: Vec<u8>, at: u32, len: u32, width: f32) -> ui.engine.GlyphMetrics {
         let size_pt = font.effective_pt()
         let n = bytes.len()
-        let lo = if at.to_u64() <= n { at.to_u64() } else { n }
-        let raw_hi = lo + len.to_u64()
-        let hi = if raw_hi <= n { raw_hi } else { n }
+        let (lo, hi) = clamp_text_range(n, at, len)
         if hi <= lo {
             return font_text_glyph_metrics(t, font.face, size_pt, 0.0, 1u64)
         }
@@ -406,6 +414,53 @@ priv fn find_slot_index(windows: Vec<WindowSlot>, host_id: u64) -> Option<u64> {
         }
     }
     .None
+}
+
+/// Look up a host's Wayland handle (0 for headless slots) under the store mutex.
+priv fn slot_wl_handle(store: std.sync.Shared<std.sync.Mutex<HostState>>, host: u64) -> Option<u64> {
+    if host == 0u64 { return .None }
+    std.sync.Shared.with_mutex<HostState, Option<u64>>(
+        store,
+        { mut st => {
+            let .Some(idx) = find_slot_index(st.windows, host) else { return .None }
+            .Some(st.windows[idx].wl_handle)
+        } },
+    )
+}
+
+/// Fill display metrics from live output metrics when available, else from logical window size.
+priv fn fill_window_display(
+    wl_handle: u64,
+    w: u32,
+    h: u32,
+    mut out: [ui.DisplayMetrics],
+) -> u64 needs { WaylandShm } {
+    if wl_handle != 0u64 {
+        let vals: [f32; 5] = [0.0; 5]
+        let ok = WaylandShm.get_output_metrics(wl_handle, mut vals)
+        if ok == 1u64 {
+            out[0u64] = make_display_metrics(vals[0u64], vals[1u64], vals[2u64], vals[3u64], vals[4u64])
+            return 1u64
+        }
+    }
+    out[0u64] = make_display_metrics(0.0, 0.0, w.to_f32(), h.to_f32(), 1.0)
+    1u64
+}
+
+priv fn host_window_display(
+    store: std.sync.Shared<std.sync.Mutex<HostState>>,
+    host: u64,
+    mut out: [ui.DisplayMetrics],
+) -> u64 needs { WaylandShm } {
+    let opt = std.sync.Shared.with_mutex<HostState, Option<(u64, u32, u32)>>(
+        store,
+        { mut st => {
+            let .Some(idx) = find_slot_index(st.windows, host) else { return .None }
+            .Some((st.windows[idx].wl_handle, st.windows[idx].width, st.windows[idx].height))
+        } },
+    )
+    let .Some((wl_handle, w, h)) = opt else { return 0u64 }
+    fill_window_display(wl_handle, w, h, mut out)
 }
 
 priv fn release_host_store(move store: std.sync.Shared<std.sync.Mutex<HostState>>) needs { WaylandShm } {
@@ -554,14 +609,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
     }
 
     fn set_title(host: u64, title: [u8]) -> u64 {
-        let (found, wl_handle) = std.sync.Shared.with_mutex<HostState, (bool, u64)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64) }
-                (true, st.windows[idx].wl_handle)
-            } },
-        )
-        if !found { return 0u64 }
+        let .Some(wl_handle) = slot_wl_handle(store, host) else { return 0u64 }
         if wl_handle != 0u64 {
             return WaylandShm.set_title(wl_handle, title)
         }
@@ -593,14 +641,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
     }
 
     fn set_min_size(host: u64, min_w_pt: f32, min_h_pt: f32) -> u64 {
-        let (found, wl_handle) = std.sync.Shared.with_mutex<HostState, (bool, u64)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64) }
-                (true, st.windows[idx].wl_handle)
-            } },
-        )
-        if !found { return 0u64 }
+        let .Some(wl_handle) = slot_wl_handle(store, host) else { return 0u64 }
         let mw = if std.f32.is_finite(min_w_pt) && min_w_pt > 0.0 { min_w_pt.to_i32() } else { 0 }
         let mh = if std.f32.is_finite(min_h_pt) && min_h_pt > 0.0 { min_h_pt.to_i32() } else { 0 }
         if wl_handle != 0u64 {
@@ -657,14 +698,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
 
     fn poll(host: u64, wait_ms: u64, mut ev: [ui.engine.HostEvent]) -> u64 {
         if ev.len == 0u64 { return 0u64 }
-        let (found, wl_handle) = std.sync.Shared.with_mutex<HostState, (bool, u64)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64) }
-                (true, st.windows[idx].wl_handle)
-            } },
-        )
-        if !found { return 0u64 }
+        let .Some(wl_handle) = slot_wl_handle(store, host) else { return 0u64 }
 
         if wl_handle == 0u64 {
             return std.sync.Shared.with_mutex<HostState, u64>(
@@ -754,19 +788,19 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
         }
 
         let offscreen = (flags & ui.PRESENT_OFFSCREEN) != 0u64
-        let (fb_out, out_w, out_h, dmg_out) = std.sync.Shared.with_mutex<HostState, (Vec<u8>, u32, u32, DamageRect)>(
+        let (fb_out, out_w, out_h, dmg_out) = std.sync.Shared.with_mutex<HostState, (Vec<u8>, u32, u32, DamageSet)>(
             store,
             { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return ([], 0u32, 0u32, DamageRect.empty()) }
+                let .Some(idx) = find_slot_index(st.windows, host) else { return ([], 0u32, 0u32, DamageSet.empty()) }
                 let w = st.windows[idx].width
                 let h = st.windows[idx].height
                 let sc = st.windows[idx].ui_scale
-                let dmg = st.windows[idx].damage.diff_and_update(
+                let dmg = st.windows[idx].damage.diff_and_update_rects(
                     w, h, sc, quads, tris, runs, text_bytes, strokes, images, clips,
                 )
                 let fb = std.mem.replace(mut st.windows[idx].fb, [])
                 if !dmg.is_empty() || fb.len() != w.to_u64() * h.to_u64() * 4u64 {
-                    render_frame_damaged(
+                    render_frame_damaged_rects(
                         mut fb,
                         w,
                         h,
@@ -793,7 +827,11 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
             } },
         )
         if !fb_out.is_empty() && wl_handle != 0u64 && !dmg_out.is_empty() {
-            let _ = WaylandShm.present_damaged(wl_handle, fb_out.view_of(), out_w, out_h, dmg_out.x, dmg_out.y, dmg_out.w, dmg_out.h)
+            let rects: [i32; 64] = [0; 64]
+            let count = dmg_out.pack_rects(mut rects)
+            if count > 0u64 {
+                let _ = WaylandShm.present_damaged_multi(wl_handle, fb_out.view_of(), out_w, out_h, rects, count)
+            }
             std.sync.Shared.with_mutex<HostState, ()>(
                 store,
                 { mut st => {
@@ -863,14 +901,7 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
     }
 
     fn clipboard_read(host: u64, mut out: [u8]) -> u64 {
-        let (found, wl_handle) = std.sync.Shared.with_mutex<HostState, (bool, u64)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64) }
-                (true, st.windows[idx].wl_handle)
-            } },
-        )
-        if !found { return 0u64 }
+        let .Some(wl_handle) = slot_wl_handle(store, host) else { return 0u64 }
         if wl_handle != 0u64 {
             return WaylandShm.clipboard_read(wl_handle, mut out)
         }
@@ -1028,46 +1059,12 @@ pub layer WaylandHost: WindowHost needs { WaylandShm, std.sys.Fs, std.sys.Clock 
 
     fn display_at_pointer(host: u64, mut out: [ui.DisplayMetrics]) -> u64 {
         if host == 0u64 || out.len == 0u64 { return 0u64 }
-        let (found, wl_handle, w, h) = std.sync.Shared.with_mutex<HostState, (bool, u64, u32, u32)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64, 0u32, 0u32) }
-                (true, st.windows[idx].wl_handle, st.windows[idx].width, st.windows[idx].height)
-            } },
-        )
-        if !found { return 0u64 }
-        if wl_handle != 0u64 {
-            let vals: [f32; 5] = [0.0; 5]
-            let ok = WaylandShm.get_output_metrics(wl_handle, mut vals)
-            if ok == 1u64 {
-                out[0u64] = make_display_metrics(vals[0u64], vals[1u64], vals[2u64], vals[3u64], vals[4u64])
-                return 1u64
-            }
-        }
-        out[0u64] = make_display_metrics(0.0, 0.0, w.to_f32(), h.to_f32(), 1.0)
-        1u64
+        host_window_display(store, host, mut out)
     }
 
     fn window_display(host: u64, mut out: [ui.DisplayMetrics]) -> u64 {
         if host == 0u64 || out.len == 0u64 { return 0u64 }
-        let (found, wl_handle, w, h) = std.sync.Shared.with_mutex<HostState, (bool, u64, u32, u32)>(
-            store,
-            { mut st => {
-                let .Some(idx) = find_slot_index(st.windows, host) else { return (false, 0u64, 0u32, 0u32) }
-                (true, st.windows[idx].wl_handle, st.windows[idx].width, st.windows[idx].height)
-            } },
-        )
-        if !found { return 0u64 }
-        if wl_handle != 0u64 {
-            let vals: [f32; 5] = [0.0; 5]
-            let ok = WaylandShm.get_output_metrics(wl_handle, mut vals)
-            if ok == 1u64 {
-                out[0u64] = make_display_metrics(vals[0u64], vals[1u64], vals[2u64], vals[3u64], vals[4u64])
-                return 1u64
-            }
-        }
-        out[0u64] = make_display_metrics(0.0, 0.0, w.to_f32(), h.to_f32(), 1.0)
-        1u64
+        host_window_display(store, host, mut out)
     }
 
     fn set_ui_scale(host: u64, scale_milli: u64) -> u64 {
@@ -1106,6 +1103,7 @@ pub struct WaylandWindow {
     pub width: u32
     pub height: u32
     pub ui_scale: f32
+    pub buffer_scale: i32
     pub fb: Vec<u8>
     pub damage: FrameDamageTracker
     pub fonts: font_raster.FaceSet
@@ -1140,6 +1138,37 @@ impl ui.engine.Backend for WaylandWindow {
     fn projects_paint() -> bool { false }
 }
 
+priv fn build_wayland_window(
+    wl_handle: u64,
+    headless: bool,
+    width: u32,
+    height: u32,
+    open_flag: bool,
+    theme: ui.tokens.Theme,
+    move fonts: font_raster.FaceSet,
+    move text: FontText,
+) -> WaylandWindow {
+    WaylandWindow {
+        core: ui.engine.ShellCore.new(0u64, theme)
+        wl_handle
+        headless
+        width
+        height
+        ui_scale: 1.0
+        buffer_scale: 1
+        fb: []
+        damage: FrameDamageTracker.new()
+        fonts: move fonts
+        text
+        glyph_cache: font_raster.GlyphCache.new()
+        images: Map.new()
+        next_image_id: 1u64
+        inbox: []
+        clipboard: []
+        open_flag
+    }
+}
+
 /// Open a live native Wayland `wl_shm` window (`!win.is_open()` if no Wayland compositor is reachable).
 pub fn WaylandWindow.open(
     w: f32,
@@ -1154,46 +1183,12 @@ pub fn WaylandWindow.open(
     let fonts = load_system_font_set()
     let text = FontText.from_font_set(fonts)
     if wl == 0u64 {
-        return WaylandWindow {
-            core: ui.engine.ShellCore.new(0u64, theme)
-            wl_handle: 0u64
-            headless: false
-            width: rw
-            height: rh
-            ui_scale: 1.0
-            fb: []
-            damage: FrameDamageTracker.new()
-            fonts: move fonts
-            text
-            glyph_cache: font_raster.GlyphCache.new()
-            images: Map.new()
-            next_image_id: 1u64
-            inbox: []
-            clipboard: []
-            open_flag: false
-        }
+        return build_wayland_window(0u64, false, rw, rh, false, theme, move fonts, move text)
     }
     let sz = WaylandShm.get_size(wl)
     let sw = (sz >> 32u64).to_u32()
     let sh = (sz & 0xFFFFFFFFu64).to_u32()
-    WaylandWindow {
-        core: ui.engine.ShellCore.new(0u64, theme)
-        wl_handle: wl
-        headless: false
-        width: if sw > 0u32 { sw } else { rw }
-        height: if sh > 0u32 { sh } else { rh }
-        ui_scale: 1.0
-        fb: []
-        damage: FrameDamageTracker.new()
-        fonts: move fonts
-        text
-        glyph_cache: font_raster.GlyphCache.new()
-        images: Map.new()
-        next_image_id: 1u64
-        inbox: []
-        clipboard: []
-        open_flag: true
-    }
+    build_wayland_window(wl, false, if sw > 0u32 { sw } else { rw }, if sh > 0u32 { sh } else { rh }, true, theme, move fonts, move text)
 }
 
 /// Open an in-memory offscreen `WaylandWindow` (no Wayland socket required; ideal for CI tests).
@@ -1206,24 +1201,7 @@ pub fn WaylandWindow.open_headless(
     let rh = clamp_dim(if h > 0.0 { h.to_u64() } else { 600u64 }, 600u32)
     let fonts = load_system_font_set()
     let text = FontText.from_font_set(fonts)
-    WaylandWindow {
-        core: ui.engine.ShellCore.new(0u64, theme)
-        wl_handle: 0u64
-        headless: true
-        width: rw
-        height: rh
-        ui_scale: 1.0
-        fb: []
-        damage: FrameDamageTracker.new()
-        fonts: move fonts
-        text
-        glyph_cache: font_raster.GlyphCache.new()
-        images: Map.new()
-        next_image_id: 1u64
-        inbox: []
-        clipboard: []
-        open_flag: true
-    }
+    build_wayland_window(0u64, true, rw, rh, true, theme, move fonts, move text)
 }
 
 pub fn WaylandWindow.is_open(win: WaylandWindow) -> bool { win.open_flag }
@@ -1299,7 +1277,8 @@ pub fn WaylandWindow.read_pixels(win: WaylandWindow, mut dst: [u8]) -> u64 {
 
 pub fn WaylandWindow.screenshot(win: WaylandWindow, path: str) -> bool needs { std.sys.Fs } {
     if !win.open_flag || path.is_empty() { return false }
-    let png = encode_bgra_png(win.fb.view_of(), win.width, win.height)
+    let bscale = if win.buffer_scale > 1 { win.buffer_scale.to_u32() } else { 1u32 }
+    let png = encode_bgra_png(win.fb.view_of(), win.width * bscale, win.height * bscale)
     if png.is_empty() { return false }
     (try std.sys.Fs.write(path, png)).is_ok()
 }
@@ -1351,6 +1330,40 @@ pub fn WaylandWindow.set_ui_scale(mut win: WaylandWindow, scale_milli: u64) -> b
 
 pub fn WaylandWindow.ui_scale(win: WaylandWindow) -> f32 {
     if win.open_flag { win.ui_scale } else { 1.0 }
+}
+
+/// Current Wayland output integer scale factor (1.0 for headless or unknown output).
+pub fn WaylandWindow.output_scale(win: WaylandWindow) -> f32 needs { WaylandShm } {
+    if !win.open_flag { return 1.0 }
+    if win.wl_handle != 0u64 {
+        let s = WaylandShm.get_output_scale(win.wl_handle)
+        if s > 0u64 { return s.to_f32() }
+    }
+    1.0
+}
+
+pub fn WaylandWindow.buffer_scale(win: WaylandWindow) -> i32 {
+    if win.open_flag { win.buffer_scale } else { 1 }
+}
+
+/// Apply `wl_surface_set_buffer_scale` for a scaled buffer (scale == 1 stays a no-op on the wire).
+pub fn WaylandWindow.apply_buffer_scale(mut win: WaylandWindow, scale: i32) -> bool needs { WaylandShm } {
+    if !win.open_flag || scale < 1 || scale > 8 { return false }
+    if win.wl_handle != 0u64 {
+        if WaylandShm.set_buffer_scale(win.wl_handle, scale) != 1u64 { return false }
+    }
+    if win.buffer_scale != scale {
+        win.buffer_scale = scale
+        win.damage.invalidate()
+    }
+    true
+}
+
+/// Non-blocking `wl_surface_frame` readiness flag (true when no frame callback is pending).
+pub fn WaylandWindow.frame_ready(win: WaylandWindow) -> bool needs { WaylandShm } {
+    if !win.open_flag { return false }
+    if win.wl_handle == 0u64 { return true }
+    WaylandShm.frame_ready(win.wl_handle) == 1u64
 }
 
 pub fn WaylandWindow.measure_text(win: WaylandWindow, text: str, size_pt: f32, face: u8) -> f32 {
@@ -1456,11 +1469,15 @@ pub fn WaylandWindow.present<Msg>(
     } else {
         scene.slab.v.decl.bytes.view_of()
     }
+    let bscale = if win.buffer_scale > 1 { win.buffer_scale.to_u32() } else { 1u32 }
+    let phys_w = win.width * bscale
+    let phys_h = win.height * bscale
+    let render_scale = win.ui_scale * bscale.to_f32()
     let fb = std.mem.replace(mut win.fb, [])
-    let dmg = win.damage.diff_and_update(
-        win.width,
-        win.height,
-        win.ui_scale,
+    let dmg = win.damage.diff_and_update_rects(
+        phys_w,
+        phys_h,
+        render_scale,
         win.core.fb.quads.view_of(),
         win.core.fb.tris.view_of(),
         win.core.fb.runs.view_of(),
@@ -1469,12 +1486,12 @@ pub fn WaylandWindow.present<Msg>(
         win.core.fb.images.view_of(),
         win.core.fb.clips.view_of(),
     )
-    if !dmg.is_empty() || fb.len() != win.width.to_u64() * win.height.to_u64() * 4u64 {
-        render_frame_damaged(
+    if !dmg.is_empty() || fb.len() != phys_w.to_u64() * phys_h.to_u64() * 4u64 {
+        render_frame_damaged_rects(
             mut fb,
-            win.width,
-            win.height,
-            win.ui_scale,
+            phys_w,
+            phys_h,
+            render_scale,
             dmg,
             win.core.fb.quads.view_of(),
             win.core.fb.tris.view_of(),
@@ -1488,7 +1505,11 @@ pub fn WaylandWindow.present<Msg>(
             mut win.glyph_cache,
         )
         if !win.headless && win.wl_handle != 0u64 && !dmg.is_empty() {
-            let _ = WaylandShm.present_damaged(win.wl_handle, fb.view_of(), win.width, win.height, dmg.x, dmg.y, dmg.w, dmg.h)
+            let rects: [i32; 64] = [0; 64]
+            let count = dmg.pack_rects(mut rects)
+            if count > 0u64 {
+                let _ = WaylandShm.present_damaged_multi(win.wl_handle, fb.view_of(), phys_w, phys_h, rects, count)
+            }
         }
     }
     win.fb = move fb
