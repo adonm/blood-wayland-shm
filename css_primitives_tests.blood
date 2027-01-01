@@ -210,6 +210,7 @@ priv fn box_shadow_reference(
     let sigma = blur * 0.5
     let inv_s = if sigma > 0.01 { 1.0 / (1.41421356 * sigma) } else { 0.0 }
     let stride = fb_w.to_u64() * 4u64
+    let kind: BoxShadowKind = if inset { .Inset } else { .Outset }
 
     let sw = if inset { w - 2.0 * spread } else { w + 2.0 * spread }
     let sh = if inset { h - 2.0 * spread } else { h + 2.0 * spread }
@@ -228,11 +229,11 @@ priv fn box_shadow_reference(
         let row = py.to_u64() * stride
         for px in 0u32..fb_w {
             let pt_x = px.to_f32() + 0.5
-            let d_elem = sdf_rrect(pt_x - elem_cx, pt_y - elem_cy, hx, hy, elem_r, false)
+            let d_elem = sdf_rrect(pt_x - elem_cx, pt_y - elem_cy, hx, hy, elem_r, CornerShape.Rounded)
             let mask = ui.clamp01(if inset { 0.5 - d_elem } else { 0.5 + d_elem })
             if mask > 0.0005 {
-                let d_sh = sdf_rrect(pt_x - sh_cx, pt_y - sh_cy, sh_hx, sh_hy, sh_r, false)
-                let a8 = scale_u8_cov(ca, shadow_erf_alpha(d_sh, sigma, inv_s, inset) * mask)
+                let d_sh = sdf_rrect(pt_x - sh_cx, pt_y - sh_cy, sh_hx, sh_hy, sh_r, CornerShape.Rounded)
+                let a8 = scale_u8_cov(ca, shadow_erf_alpha(d_sh, sigma, inv_s, kind) * mask)
                 if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8) }
             }
         }

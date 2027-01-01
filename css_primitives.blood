@@ -6,6 +6,24 @@
 /// - SIMD BGRA8 -> RGBA8 texture swizzle helper (`bgra_to_rgba`)
 namespace wayland_shm
 
+@derive(Copy, Eq)
+priv enum AaPadding { Tight, Padded }
+
+@derive(Copy, Eq)
+priv enum GradientKind { Linear, Radial }
+
+@derive(Copy, Eq)
+priv enum SpanOpacity { Blended, Opaque }
+
+@derive(Copy, Eq)
+priv enum VerticalGradient { ToTop, ToBottom }
+
+@derive(Copy, Eq, Show)
+pub enum BoxShadowKind { Outset, Inset }
+
+@derive(Copy, Eq)
+priv enum ElementBand { Outside, Inside }
+
 /// Pack straight sRGB `(r, g, b, a)` channels into a `0xAARRGGBB` (`WL_SHM_FORMAT_ARGB8888`) `u32`.
 @inline(always)
 pub fn argb(r: u8, g: u8, b: u8, a: u8) -> u32 {
@@ -68,8 +86,8 @@ priv fn validate_css_clip(fb_len: u64, fb_w: u32, fb_h: u32, x: f32, y: f32, w: 
 }
 
 @inline(always)
-priv fn rect_px_bounds(x: f32, y: f32, w: f32, h: f32, aa_pad: bool, c: CssClip) -> (i32, i32, i32, i32) {
-    if aa_pad {
+priv fn rect_px_bounds(x: f32, y: f32, w: f32, h: f32, pad: AaPadding, c: CssClip) -> (i32, i32, i32, i32) {
+    if pad is .Padded {
         (floor_px(x - 1.0, c.cx0, c.cx1), floor_px(y - 1.0, c.cy0, c.cy1), ceil_px(x + w + 1.0, c.cx0, c.cx1), ceil_px(y + h + 1.0, c.cy0, c.cy1))
     } else {
         (floor_px(x + 0.5, c.cx0, c.cx1), floor_px(y + 0.5, c.cy0, c.cy1), floor_px(x + w + 0.5, c.cx0, c.cx1), floor_px(y + h + 0.5, c.cy0, c.cy1))
@@ -126,16 +144,17 @@ priv fn eval_gradient_stops(stops: [GradientStop], t: f64) -> u32 {
 }
 
 /// Build a stack-allocated 256-entry gradient LUT (linear or radial `d^2`), returning `(lut, all_opaque)`.
-priv fn build_gradient_lut(stops: [GradientStop], radial_d2: bool) -> ([u32; 256], bool) {
+priv fn build_gradient_lut(stops: [GradientStop], kind: GradientKind) -> ([u32; 256], SpanOpacity) {
     let lut: [u32; 256] = [0u32; 256]
     let all_opaque = true
     for i in 0u64..256u64 {
         let f = i.to_f64() / 255.0
-        let c = eval_gradient_stops(stops, if radial_d2 { std.f64.sqrt(f) } else { f })
+        let c = eval_gradient_stops(stops, if kind is .Radial { std.f64.sqrt(f) } else { f })
         lut[i] = c
         if (c >> 24u32) != 255u32 { all_opaque = false }
     }
-    (lut, all_opaque)
+    let opacity: SpanOpacity = if all_opaque { .Opaque } else { .Blended }
+    (lut, opacity)
 }
 
 /// Normalize per-corner radii per CSS Backgrounds 3 §5.5 so adjacent corner arcs never overlap.
@@ -250,11 +269,11 @@ priv fn blend_argb_slice(mut row: [u8], di: u64, c: u32) {
 priv fn clamp_lut_index(fp: i32) -> u64 { std.num.clamp(fp >> 16, 0, 255).to_u64() }
 
 @overflow(wrap)
-priv fn fill_lut_span_linear(mut span: [u8], lut: [u32; 256], all_opaque: bool, t_start_fp: i32, dt_fp: i32) {
+priv fn fill_lut_span_linear(mut span: [u8], lut: [u32; 256], opacity: SpanOpacity, t_start_fp: i32, dt_fp: i32) {
     let t_fp = t_start_fp
     let di: u64 = 0u64
     let n = span.len
-    if all_opaque {
+    if opacity is .Opaque {
         while di < n {
             write_opaque_argb_slice(mut span, di, lut[clamp_lut_index(t_fp)])
             t_fp += dt_fp
@@ -277,15 +296,15 @@ priv fn advance_skip(px: i32, sx0: i32, sx1: i32) -> i32 {
 @overflow(wrap)
 priv fn blend_rrect_lut_row(
     mut fb: Vec<u8>, row: u64, px0: i32, px1: i32, sx0: i32, sx1: i32,
-    rcx: f32, rel_y: f32, hx: f32, hy: f32, rad: f32, lut: [u32; 256], all_opaque: bool, t_row_fp: i32, dt_fp: i32,
+    rcx: f32, rel_y: f32, hx: f32, hy: f32, rad: f32, lut: [u32; 256], opacity: SpanOpacity, t_row_fp: i32, dt_fp: i32,
 ) {
     if sx0 < sx1 {
-        fill_lut_span_linear(mut fb.slice_mut(row + sx0.to_u64() * 4u64, row + sx1.to_u64() * 4u64), lut, all_opaque, t_row_fp + (sx0 - px0) * dt_fp, dt_fp)
+        fill_lut_span_linear(mut fb.slice_mut(row + sx0.to_u64() * 4u64, row + sx1.to_u64() * 4u64), lut, opacity, t_row_fp + (sx0 - px0) * dt_fp, dt_fp)
     }
     if rad <= 0.01 { return }
     let px = advance_skip(px0, sx0, sx1)
     while px < px1 {
-        let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, false))
+        let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, CornerShape.Rounded))
         if cov > 0.0005 {
             let col = lut[clamp_lut_index(t_row_fp + (px - px0) * dt_fp)]
             let ca = scale_u8_cov(argb_a(col), cov)
@@ -300,7 +319,7 @@ priv fn blend_rrect_lut_row(
 @overflow(wrap)
 priv fn fill_linear_vertical(
     mut fb: Vec<u8>, stride: u64, x: f32, y: f32, w: f32, h: f32, hx: f32, hy: f32, rad: f32,
-    px0: i32, py0: i32, px1: i32, py1: i32, lut: [u32; 256], is_top: bool,
+    px0: i32, py0: i32, px1: i32, py1: i32, lut: [u32; 256], dir: VerticalGradient,
 ) {
     let inv_h = 1.0 / max_f32(h, 1.0e-5)
     let rcx = x + hx
@@ -308,7 +327,7 @@ priv fn fill_linear_vertical(
     for py in py0..py1 {
         let pt_y = py.to_f32() + 0.5
         let raw_t = (pt_y - y) * inv_h
-        let col = lut[clamp_i32_range(ui.clamp01(if is_top { 1.0 - raw_t } else { raw_t }) * 255.0 + 0.5, 0, 255).to_u64()]
+        let col = lut[clamp_i32_range(ui.clamp01(if dir is .ToTop { 1.0 - raw_t } else { raw_t }) * 255.0 + 0.5, 0, 255).to_u64()]
         let ca = argb_a(col)
         if ca == 0u8 { continue }
         let cr = argb_r(col)
@@ -321,7 +340,7 @@ priv fn fill_linear_vertical(
         let rel_y = pt_y - rcy
         let px = advance_skip(px0, sx0, sx1)
         while px < px1 {
-            let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, false))
+            let cov = ui.clamp01(0.5 - sdf_rrect((px.to_f32() + 0.5) - rcx, rel_y, hx, hy, rad, CornerShape.Rounded))
             if cov > 0.0005 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, scale_u8_cov(ca, cov)) }
             px = advance_skip(px + 1, sx0, sx1)
         }
@@ -337,7 +356,7 @@ priv fn fill_linear_horizontal_tiled(
     while tx < px1 {
         let chunk = std.num.min(px1 - tx, 512)
         let chunk_bytes = chunk.to_u64() * 4u64
-        fill_lut_span_linear(mut tile[0u64..chunk_bytes], lut, true, t_start_fp + (tx - px0) * dt_fp, dt_fp)
+        fill_lut_span_linear(mut tile[0u64..chunk_bytes], lut, SpanOpacity.Opaque, t_start_fp + (tx - px0) * dt_fp, dt_fp)
         let bx = tx.to_u64() * 4u64
         for py in py0..py1 {
             let row = py.to_u64() * stride + bx
@@ -364,7 +383,7 @@ priv fn prep_gradient_rect(
         fill_rounded_rect_corners(mut fb, fb_w, fb_h, x, y, w, h, CornerRadii.uniform(rad), stops[0u64].color, c.rect)
         return GradSetup {}
     }
-    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, rad > 0.01, c)
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, if rad > 0.01 { AaPadding.Padded } else { AaPadding.Tight }, c)
     if px0 >= px1 || py0 >= py1 { return GradSetup {} }
     GradSetup { ok: true, hx, hy, rad, px0, py0, px1, py1 }
 }
@@ -379,7 +398,7 @@ pub fn fill_linear_gradient_rect(
 ) {
     let g = prep_gradient_rect(mut fb, fb_w, fb_h, x, y, w, h, stops, radius, clip)
     if !g.ok { return }
-    let (lut, all_opaque) = build_gradient_lut(stops, false)
+    let (lut, opacity) = build_gradient_lut(stops, GradientKind.Linear)
     let norm_deg = if std.f32.is_finite(angle_deg) { std.f32.rem_euclid(angle_deg, 360.0) } else { 180.0 }
     let stride = fb_w.to_u64() * 4u64
     let rcx = x + g.hx
@@ -387,7 +406,7 @@ pub fn fill_linear_gradient_rect(
 
     let is_top = norm_deg < 0.05 || norm_deg > 359.95
     if is_top || std.f32.abs(norm_deg - 180.0) < 0.05 {
-        fill_linear_vertical(mut fb, stride, x, y, w, h, g.hx, g.hy, g.rad, g.px0, g.py0, g.px1, g.py1, lut, is_top)
+        fill_linear_vertical(mut fb, stride, x, y, w, h, g.hx, g.hy, g.rad, g.px0, g.py0, g.px1, g.py1, lut, if is_top { VerticalGradient.ToTop } else { VerticalGradient.ToBottom })
         return
     }
     let is_right = std.f32.abs(norm_deg - 90.0) < 0.05
@@ -396,14 +415,14 @@ pub fn fill_linear_gradient_rect(
         let dt_fp = ((if is_right { 1.0 } else { -1.0 }) * inv_w * 255.0 * 65536.0).to_i32()
         let raw0 = ((g.px0.to_f32() + 0.5) - x) * inv_w
         let t_start_fp = ((if is_right { raw0 } else { 1.0 - raw0 }) * 255.0 * 65536.0 + 32768.0).to_i32()
-        if g.rad <= 0.01 && all_opaque {
+        if g.rad <= 0.01 && opacity is .Opaque {
             fill_linear_horizontal_tiled(mut fb, stride, g.px0, g.py0, g.px1, g.py1, lut, t_start_fp, dt_fp)
             return
         }
         for py in g.py0..g.py1 {
             let pt_y = py.to_f32() + 0.5
             let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, g.hy, g.rad, pt_y, g.px0, g.px1)
-            blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, pt_y - rcy, g.hx, g.hy, g.rad, lut, all_opaque, t_start_fp, dt_fp)
+            blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, pt_y - rcy, g.hx, g.hy, g.rad, lut, opacity, t_start_fp, dt_fp)
         }
         return
     }
@@ -421,21 +440,21 @@ pub fn fill_linear_gradient_rect(
         let rel_y = pt_y - rcy
         let t_row_fp = ((127.5 + base_x * step_x + rel_y * step_y) * 65536.0 + 32768.0).to_i32()
         let (sx0, sx1) = rrect_row_safe_span(x, w, rcy, g.hy, g.rad, pt_y, g.px0, g.px1)
-        blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, rel_y, g.hx, g.hy, g.rad, lut, all_opaque, t_row_fp, dt_dx_fp)
+        blend_rrect_lut_row(mut fb, py.to_u64() * stride, g.px0, g.px1, sx0, sx1, rcx, rel_y, g.hx, g.hy, g.rad, lut, opacity, t_row_fp, dt_dx_fp)
     }
 }
 
 // --- 2. Multi-stop CSS Radial Gradient ---
 
 @overflow(wrap)
-priv fn fill_radial_ellipse_span(mut span: [u8], lut: [u32; 256], all_opaque: bool, ux0: f32, inv_rx: f32, uy2: f32) {
+priv fn fill_radial_ellipse_span(mut span: [u8], lut: [u32; 256], opacity: SpanOpacity, ux0: f32, inv_rx: f32, uy2: f32) {
     let ux = ux0
     let di: u64 = 0u64
     let n = span.len
     while di < n {
         let d2 = ux * ux + uy2
         let li = if d2 >= 1.0 { 255u64 } else { std.num.min((d2 * 255.0 + 0.5).to_u64(), 255u64) }
-        if all_opaque { write_opaque_argb_slice(mut span, di, lut[li]) } else { blend_argb_slice(mut span, di, lut[li]) }
+        if opacity is .Opaque { write_opaque_argb_slice(mut span, di, lut[li]) } else { blend_argb_slice(mut span, di, lut[li]) }
         ux += inv_rx
         di += 4u64
     }
@@ -453,7 +472,7 @@ priv fn blend_radial_rrect_edges(
             if px >= px1 { break }
         }
         let pt_x = px.to_f32() + 0.5
-        let cov = ui.clamp01(0.5 - sdf_rrect(pt_x - rcx, rel_y, hx, hy, rad, false))
+        let cov = ui.clamp01(0.5 - sdf_rrect(pt_x - rcx, rel_y, hx, hy, rad, CornerShape.Rounded))
         if cov > 0.0005 {
             let ux = (pt_x - gcx) * inv_rx
             let d2 = ux * ux + uy2
@@ -475,7 +494,7 @@ pub fn fill_radial_gradient_rect(
 ) {
     let g = prep_gradient_rect(mut fb, fb_w, fb_h, x, y, w, h, stops, radius, clip)
     if !g.ok { return }
-    let (lut, all_opaque) = build_gradient_lut(stops, true)
+    let (lut, opacity) = build_gradient_lut(stops, GradientKind.Radial)
     let gcx = x + w * ((if std.f32.is_finite(cx_pct) { cx_pct } else { 50.0 }) * 0.01)
     let gcy = y + h * ((if std.f32.is_finite(cy_pct) { cy_pct } else { 50.0 }) * 0.01)
     let rx = max_f32(max_f32(std.f32.abs(gcx - x), std.f32.abs((x + w) - gcx)) * 1.41421356, 1.0e-4)
@@ -502,7 +521,7 @@ pub fn fill_radial_gradient_rect(
                 let ex1 = ceil_px(gcx + half_chord, ex0, sx1)
                 fill_or_blend_row_span(mut fb, row, sx0, ex0, argb_b(outer), argb_g(outer), argb_r(outer), argb_a(outer))
                 if ex0 < ex1 {
-                    fill_radial_ellipse_span(mut fb.slice_mut(row + ex0.to_u64() * 4u64, row + ex1.to_u64() * 4u64), lut, all_opaque, ((ex0.to_f32() + 0.5) - gcx) * inv_rx, inv_rx, uy2)
+                    fill_radial_ellipse_span(mut fb.slice_mut(row + ex0.to_u64() * 4u64, row + ex1.to_u64() * 4u64), lut, opacity, ((ex0.to_f32() + 0.5) - gcx) * inv_rx, inv_rx, uy2)
                 }
                 fill_or_blend_row_span(mut fb, row, ex1, sx1, argb_b(outer), argb_g(outer), argb_r(outer), argb_a(outer))
             }
@@ -516,8 +535,8 @@ pub fn fill_radial_gradient_rect(
 // --- 3. Analytical SDF + Fast-Erf CSS `box-shadow` (Outset & Inset) ---
 
 @inline(always)
-priv fn shadow_erf_alpha(d: f32, sigma: f32, inv_sqrt2_sigma: f32, inset: bool) -> f32 {
-    let s = if inset { d } else { -d }
+priv fn shadow_erf_alpha(d: f32, sigma: f32, inv_sqrt2_sigma: f32, kind: BoxShadowKind) -> f32 {
+    let s = if kind is .Inset { d } else { -d }
     if sigma <= 0.01 { ui.clamp01(0.5 + s) } else { ui.clamp01(0.5 * (1.0 + fast_erf(s * inv_sqrt2_sigma))) }
 }
 
@@ -529,7 +548,7 @@ priv struct ShadowSpec {
 
 @overflow(wrap)
 priv fn fill_inset_box_shadow(mut fb: Vec<u8>, fb_w: u32, fb_h: u32, c: CssClip, s: ShadowSpec) {
-    let (px0, py0, px1, py1) = rect_px_bounds(s.x, s.y, s.w, s.h, true, c)
+    let (px0, py0, px1, py1) = rect_px_bounds(s.x, s.y, s.w, s.h, AaPadding.Padded, c)
     if px0 >= px1 || py0 >= py1 { return }
     let hole_w = s.w - 2.0 * s.spread
     let hole_h = s.h - 2.0 * s.spread
@@ -572,7 +591,7 @@ priv fn fill_inset_box_shadow(mut fb: Vec<u8>, fb_w: u32, fb_h: u32, c: CssClip,
             let fx0 = ceil_px(max_f32(hole_x + inset_x, elem_safe_x0), px0, px1)
             let fx1 = floor_px(min_f32(hole_x + hole_w - inset_x, elem_safe_x1), fx0, px1)
             if fx0 < fx1 {
-                let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(hole_ry) - hole_hy, s.sigma, s.inv_s, true))
+                let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(hole_ry) - hole_hy, s.sigma, s.inv_s, BoxShadowKind.Inset))
                 if sa8 > 0u8 { blend_bgra_span(mut fb.slice_mut(row + fx0.to_u64() * 4u64, row + fx1.to_u64() * 4u64), s.cb, s.cg, s.cr, sa8) }
                 row_skip_x0 = fx0
                 row_skip_x1 = fx1
@@ -581,10 +600,10 @@ priv fn fill_inset_box_shadow(mut fb: Vec<u8>, fb_w: u32, fb_h: u32, c: CssClip,
         let px = advance_skip(px0, row_skip_x0, row_skip_x1)
         while px < px1 {
             let pt_x = px.to_f32() + 0.5
-            let in_mask = ui.clamp01(0.5 - sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, false))
+            let in_mask = ui.clamp01(0.5 - sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, CornerShape.Rounded))
             if in_mask > 0.0005 {
-                let d_hole = sdf_rrect(pt_x - hole_cx, hole_ry, hole_hx, hole_hy, hole_r, false)
-                let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_hole, s.sigma, s.inv_s, true) * in_mask)
+                let d_hole = sdf_rrect(pt_x - hole_cx, hole_ry, hole_hx, hole_hy, hole_r, CornerShape.Rounded)
+                let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_hole, s.sigma, s.inv_s, BoxShadowKind.Inset) * in_mask)
                 if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, s.cr, s.cg, s.cb, a8) }
             }
             px = advance_skip(px + 1, row_skip_x0, row_skip_x1)
@@ -595,17 +614,18 @@ priv fn fill_inset_box_shadow(mut fb: Vec<u8>, fb_w: u32, fb_h: u32, c: CssClip,
 @overflow(wrap)
 priv fn outset_shadow_row(
     mut fb: Vec<u8>, row: u64, px0: i32, px1: i32, skip_x0: i32, skip_x1: i32,
-    in_elem_y: bool, elem_px0: i32, elem_px1: i32, elem_ry: f32, sh_cx: f32, sh_ry: f32, sh_hx: f32, sh_hy: f32, sh_r: f32, s: ShadowSpec,
+    band: ElementBand, elem_px0: i32, elem_px1: i32, elem_ry: f32, sh_cx: f32, sh_ry: f32, sh_hx: f32, sh_hy: f32, sh_r: f32, s: ShadowSpec,
 ) {
+    let in_elem_y = band is .Inside
     let px = advance_skip(px0, skip_x0, skip_x1)
     while px < px1 {
         let pt_x = px.to_f32() + 0.5
         let out_mask: f32 = if in_elem_y && px >= elem_px0 && px < elem_px1 {
-            ui.clamp01(0.5 + sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, false))
+            ui.clamp01(0.5 + sdf_rrect(pt_x - s.elem_cx, elem_ry, s.hx, s.hy, s.elem_r, CornerShape.Rounded))
         } else { 1.0 }
         if out_mask > 0.0005 {
-            let d_sh = sdf_rrect(pt_x - sh_cx, sh_ry, sh_hx, sh_hy, sh_r, false)
-            let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_sh, s.sigma, s.inv_s, false) * out_mask)
+            let d_sh = sdf_rrect(pt_x - sh_cx, sh_ry, sh_hx, sh_hy, sh_r, CornerShape.Rounded)
+            let a8 = scale_u8_cov(s.ca, shadow_erf_alpha(d_sh, s.sigma, s.inv_s, BoxShadowKind.Outset) * out_mask)
             if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, s.cr, s.cg, s.cb, a8) }
         }
         px = advance_skip(px + 1, skip_x0, skip_x1)
@@ -647,13 +667,13 @@ priv fn fill_outset_box_shadow(mut fb: Vec<u8>, fb_w: u32, c: CssClip, s: Shadow
         let row = py.to_u64() * stride
         let in_elem_y = py >= elem_py0 && py < elem_py1
         let (skip_x0, skip_x1) = if !in_elem_y && flat_x0 < flat_x1 && std.f32.abs(sh_ry) >= sh_hy - sh_r {
-            let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(sh_ry) - sh_hy, s.sigma, s.inv_s, false))
+            let sa8 = scale_u8_cov(s.ca, shadow_erf_alpha(std.f32.abs(sh_ry) - sh_hy, s.sigma, s.inv_s, BoxShadowKind.Outset))
             if sa8 > 0u8 { blend_bgra_span(mut fb.slice_mut(row + flat_x0.to_u64() * 4u64, row + flat_x1.to_u64() * 4u64), s.cb, s.cg, s.cr, sa8) }
             (flat_x0, flat_x1)
         } else {
             rrect_band_skip(occ, py, px1)
         }
-        outset_shadow_row(mut fb, row, px0, px1, skip_x0, skip_x1, in_elem_y, elem_px0, elem_px1, pt_y - s.elem_cy, sh_cx, sh_ry, sh_hx, sh_hy, sh_r, s)
+        outset_shadow_row(mut fb, row, px0, px1, skip_x0, skip_x1, if in_elem_y { ElementBand.Inside } else { ElementBand.Outside }, elem_px0, elem_px1, pt_y - s.elem_cy, sh_cx, sh_ry, sh_hx, sh_hy, sh_r, s)
     }
 }
 
@@ -665,6 +685,7 @@ pub fn fill_box_shadow(
     offset_x: f32, offset_y: f32, blur_radius: f32, spread_radius: f32,
     radius: f32, color: u32, inset: bool, clip: DamageRect,
 ) {
+    let kind: BoxShadowKind = if inset { .Inset } else { .Outset }
     let ca = argb_a(color)
     if ca == 0u8 { return }
     let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
@@ -682,7 +703,7 @@ pub fn fill_box_shadow(
         sigma, inv_s: if sigma > 0.01 { 1.0 / (1.41421356 * sigma) } else { 0.0 }, extent: blur * 1.5 + 1.5,
         color, cr: argb_r(color), cg: argb_g(color), cb: argb_b(color), ca,
     }
-    if inset { fill_inset_box_shadow(mut fb, fb_w, fb_h, c, spec) } else { fill_outset_box_shadow(mut fb, fb_w, c, spec) }
+    if kind is .Inset { fill_inset_box_shadow(mut fb, fb_w, fb_h, c, spec) } else { fill_outset_box_shadow(mut fb, fb_w, c, spec) }
 }
 
 // --- 4. Per-Corner Rounded Rectangle Fill ---
@@ -700,11 +721,11 @@ pub fn fill_rounded_rect_corners(
     if c.clip.is_empty() { return }
     let (tl, tr, br, bl) = normalize_corner_radii(w, h, radii)
     if max_f32(max_f32(tl, tr), max_f32(br, bl)) <= 0.01 {
-        let (x0, y0, x1, y1) = rect_px_bounds(x, y, w, h, false, c)
+        let (x0, y0, x1, y1) = rect_px_bounds(x, y, w, h, AaPadding.Tight, c)
         fill_solid_rect_fast(mut fb, fb_w.to_i32(), x0, y0, x1, y1, cr, cg, cb, ca)
         return
     }
-    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, true, c)
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, AaPadding.Padded, c)
     if px0 >= px1 || py0 >= py1 { return }
 
     let bands = compute_rrect_bands(x, y, w, h, tl, tr, br, bl, 1.0, px0, py0, px1, py1)
@@ -724,7 +745,7 @@ pub fn fill_rounded_rect_corners(
         let px = advance_skip(px0, skip_x0, skip_x1)
         while px < px1 {
             let rel_x = (px.to_f32() + 0.5) - rcx
-            let cov = ui.clamp01(0.5 - sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), false))
+            let cov = ui.clamp01(0.5 - sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), CornerShape.Rounded))
             if cov > 0.0005 {
                 let a8 = scale_u8_cov(ca, cov)
                 if a8 > 0u8 { blend_bgra(mut fb, row + px.to_u64() * 4u64, cr, cg, cb, a8) }
@@ -880,7 +901,7 @@ pub fn stroke_rounded_rect_styled(
         return
     }
 
-    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, true, c)
+    let (px0, py0, px1, py1) = rect_px_bounds(x, y, w, h, AaPadding.Padded, c)
     if px0 >= px1 || py0 >= py1 { return }
     let bands = compute_rrect_bands(x, y, w, h, tl, tr, br, bl, bw + 1.5, px0, py0, px1, py1)
     let perim = make_border_perim(x, y, w, h, tl, tr, br, bl, bw * 0.5)
@@ -902,7 +923,7 @@ pub fn stroke_rounded_rect_styled(
         while px < px1 {
             let pt_x = px.to_f32() + 0.5
             let rel_x = pt_x - rcx
-            let d = sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), false)
+            let d = sdf_rrect(rel_x, rel_y, hx, hy, corner_radius_at(rel_x, rel_y, tl, tr, br, bl), CornerShape.Rounded)
             let outer_cov = ui.clamp01(0.5 - d)
             let inner_cov = ui.clamp01(0.5 - (d + bw))
             let ring_cov = ui.clamp01(outer_cov - inner_cov)

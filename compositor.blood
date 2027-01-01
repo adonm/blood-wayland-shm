@@ -4,6 +4,36 @@
 /// with pure-Blood text shaping & glyph rasterization via `font_raster`.
 namespace wayland_shm
 
+@derive(Copy, Eq)
+priv enum CornerShape { Rounded, Squircle }
+
+@derive(Copy, Eq)
+priv enum ShadowProfile { Soft, Sharp }
+
+@derive(Copy, Eq)
+priv enum BorderMode { Borderless, Bordered }
+
+@derive(Copy, Eq)
+priv enum ShadowMode { Unshadowed, Shadowed }
+
+@derive(Copy, Eq)
+priv enum StrokeGeometry { Line, Quadratic, Arc }
+
+@derive(Copy, Eq)
+priv enum CapShape { Flat, Round }
+
+@derive(Copy, Eq)
+priv enum LayerKind { Base, Overlay }
+
+@derive(Copy, Eq)
+priv struct BandPresence {
+    quads: bool = false
+    tris: bool = false
+    images: bool = false
+    strokes: bool = false
+    runs: bool = false
+}
+
 /// Uploaded straight-alpha sRGB RGBA8 texture retained for `ImageInst` rendering.
 pub struct UploadedImage {
     pub width: u32
@@ -366,7 +396,7 @@ priv fn digest_stroke(s: ui.engine.StrokeInst, clips: [ui.engine.ClipRect], fb_w
     let rc = resolve_indexed_clip(meta[0u64], clips, fb_w, fb_h, scale)
     let ctrl = std.simd.f32x4.to_array(s.ctrl)
     let end_w = std.simd.f32x4.to_array(s.end_w)
-    let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(ctrl, end_w, meta[3u64] == ui.engine.STROKE_ARC)
+    let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(ctrl, end_w, stroke_geometry_of(meta[3u64]))
     let h = mix_u64(0xBF58476D1CE4E5B9u64, (meta[2u64].to_u64() << 32u64) | meta[3u64].to_u64())
     h = mix_u64(h, (meta[0u64].to_u64() << 32u64) | meta[1u64].to_u64())
     h = hash_resolved_clip(hash_f16x4(hash_f16x4(hash_f32x4(hash_f32x4(h, s.ctrl), s.end_w), s.arc), s.ink), rc)
@@ -767,14 +797,14 @@ priv fn corner_radius_at(px: f32, py: f32, r_tl: f32, r_tr: f32, r_br: f32, r_bl
 }
 
 @inline(always)
-priv fn sdf_rrect(px: f32, py: f32, hx: f32, hy: f32, r: f32, squircle: bool) -> f32 {
+priv fn sdf_rrect(px: f32, py: f32, hx: f32, hy: f32, r: f32, corner: CornerShape) -> f32 {
     let min_half = min_f32(hx, hy)
     let rad = min_f32(r, min_half)
     let qx = std.f32.abs(px) - (hx - rad)
     let qy = std.f32.abs(py) - (hy - rad)
     let qpx = max_f32(qx, 0.0)
     let qpy = max_f32(qy, 0.0)
-    let outer: f32 = if squircle && rad > 1.5 && rad < min_half * 0.95 && qpx > 0.0 && qpy > 0.0 {
+    let outer: f32 = if corner is .Squircle && rad > 1.5 && rad < min_half * 0.95 && qpx > 0.0 && qpy > 0.0 {
         let t = std.f32.smoothstep(0.55, 0.95, rad / max_f32(min_half, 1.0e-4))
         let exp_p = 2.7 + (2.0 - 2.7) * t
         std.f32.pow(std.f32.pow(qpx / rad, exp_p) + std.f32.pow(qpy / rad, exp_p), 1.0 / exp_p) * rad
@@ -784,11 +814,11 @@ priv fn sdf_rrect(px: f32, py: f32, hx: f32, hy: f32, r: f32, squircle: bool) ->
     outer + min_f32(max_f32(qx, qy), 0.0) - rad
 }
 
-priv fn shadow_box_alpha(px: f32, py: f32, hx: f32, hy: f32, rad: f32, sigma: f32, sharp: bool) -> f32 {
+priv fn shadow_box_alpha(px: f32, py: f32, hx: f32, hy: f32, rad: f32, sigma: f32, profile: ShadowProfile) -> f32 {
     let inv_s = 1.0 / (1.41421356 * max_f32(sigma * 0.5, 0.5))
     let ax = std.f32.abs(px)
     let ay = std.f32.abs(py)
-    if sharp {
+    if profile is .Sharp {
         let gx = 0.5 * (std.f32.erf((hx - ax) * inv_s) + std.f32.erf((hx + ax) * inv_s))
         let gy = 0.5 * (std.f32.erf((hy - ay) * inv_s) + std.f32.erf((hy + ay) * inv_s))
         return ui.clamp01(gx * gy)
@@ -826,10 +856,10 @@ priv fn fill_solid_rect_fast(mut fb: Vec<u8>, fb_w: i32, x0: i32, y0: i32, x1: i
 
 @inline(always)
 priv fn edge_fill_border_alphas(
-    d: f32, fill_cov: f32, inv_2aa: f32, has_border: bool, bw: f32, fill_a: u8, brd_a: u8,
+    d: f32, fill_cov: f32, inv_2aa: f32, border: BorderMode, bw: f32, fill_a: u8, brd_a: u8,
 ) -> (u8, u8) {
     if fill_cov <= 0.0005 { return (0u8, 0u8) }
-    if !has_border {
+    if border is .Borderless {
         return (if fill_a > 0u8 { scale_u8_cov(fill_a, fill_cov) } else { 0u8 }, 0u8)
     }
     let ring_cov = ui.clamp01(fill_cov - ui.clamp01(0.5 - (d + bw) * inv_2aa))
@@ -842,7 +872,7 @@ priv fn edge_fill_border_alphas(
 @overflow(wrap)
 priv fn blend_straight_edge_rows(
     mut fb: Vec<u8>, fb_w: i32, x0: i32, x1: i32, y0: i32, y1: i32,
-    cy: f32, hy: f32, inv_scale: f32, inv_2aa: f32, has_border: bool, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
+    cy: f32, hy: f32, inv_scale: f32, inv_2aa: f32, border: BorderMode, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
 ) {
     if x0 >= x1 || y0 >= y1 { return }
     let stride = fb_w.to_u64() * 4u64
@@ -850,7 +880,7 @@ priv fn blend_straight_edge_rows(
     let bx1 = x1.to_u64() * 4u64
     for y in y0..y1 {
         let d = std.f32.abs((y.to_f32() + 0.5) * inv_scale - cy) - hy
-        let (ba, ra) = edge_fill_border_alphas(d, ui.clamp01(0.5 - d * inv_2aa), inv_2aa, has_border, bw, fill_srgb[3u64], brd_srgb[3u64])
+        let (ba, ra) = edge_fill_border_alphas(d, ui.clamp01(0.5 - d * inv_2aa), inv_2aa, border, bw, fill_srgb[3u64], brd_srgb[3u64])
         let row = y.to_u64() * stride
         if ba > 0u8 { blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), fill_srgb[2u64], fill_srgb[1u64], fill_srgb[0u64], ba) }
         if ra > 0u8 { blend_bgra_span(mut fb.slice_mut(row + bx0, row + bx1), brd_srgb[2u64], brd_srgb[1u64], brd_srgb[0u64], ra) }
@@ -860,13 +890,13 @@ priv fn blend_straight_edge_rows(
 @overflow(wrap)
 priv fn blend_straight_edge_cols(
     mut fb: Vec<u8>, fb_w: i32, x0: i32, x1: i32, y0: i32, y1: i32,
-    cx: f32, hx: f32, inv_scale: f32, inv_2aa: f32, has_border: bool, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
+    cx: f32, hx: f32, inv_scale: f32, inv_2aa: f32, border: BorderMode, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
 ) {
     if x0 >= x1 || y0 >= y1 { return }
     let stride = fb_w.to_u64() * 4u64
     for x in x0..x1 {
         let d = std.f32.abs((x.to_f32() + 0.5) * inv_scale - cx) - hx
-        let (ba, ra) = edge_fill_border_alphas(d, ui.clamp01(0.5 - d * inv_2aa), inv_2aa, has_border, bw, fill_srgb[3u64], brd_srgb[3u64])
+        let (ba, ra) = edge_fill_border_alphas(d, ui.clamp01(0.5 - d * inv_2aa), inv_2aa, border, bw, fill_srgb[3u64], brd_srgb[3u64])
         if ba == 0u8 && ra == 0u8 { continue }
         let x_off = x.to_u64() * 4u64
         for y in y0..y1 {
@@ -880,14 +910,14 @@ priv fn blend_straight_edge_cols(
 @overflow(wrap)
 priv fn draw_sharp_quad(
     mut fb: Vec<u8>, fb_w: i32, scale: f32, rc: ResolvedClip,
-    rx: f32, ry: f32, rw: f32, rh: f32, has_border: bool, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
+    rx: f32, ry: f32, rw: f32, rh: f32, border: BorderMode, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
 ) {
     let x0 = floor_px(rx * scale + 0.5, rc.px0, rc.px1)
     let y0 = floor_px(ry * scale + 0.5, rc.py0, rc.py1)
     let x1 = floor_px((rx + rw) * scale + 0.5, rc.px0, rc.px1)
     let y1 = floor_px((ry + rh) * scale + 0.5, rc.py0, rc.py1)
     if x0 >= x1 || y0 >= y1 { return }
-    if !has_border {
+    if border is .Borderless {
         fill_solid_rect_fast(mut fb, fb_w, x0, y0, x1, y1, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], fill_srgb[3u64])
         return
     }
@@ -928,8 +958,10 @@ priv struct QuadFastSkip {
 priv fn quad_fill_fast_bands(
     mut fb: Vec<u8>, fb_w: i32, scale: f32, inv_scale: f32, aa: f32, inv_2aa: f32, rc: ResolvedClip,
     rx: f32, ry: f32, rw: f32, rh: f32, px0: i32, py0: i32, px1: i32, py1: i32,
-    r4: [f32; 4], has_shadow: bool, has_border: bool, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
+    r4: [f32; 4], shadow: ShadowMode, border: BorderMode, bw: f32, fill_srgb: [u8; 4], brd_srgb: [u8; 4],
 ) -> QuadFastSkip {
+    let has_shadow = shadow is .Shadowed
+    let has_border = border is .Bordered
     let sc_x0 = if rc.active { ceil_px(rc.x0 * scale, px0, px1) } else { px0 }
     let sc_x1 = if rc.active { floor_px(rc.x1 * scale, sc_x0, px1) } else { px1 }
     let sc_y0 = if rc.active { ceil_px(rc.y0 * scale, py0, py1) } else { py0 }
@@ -976,16 +1008,16 @@ priv fn quad_fill_fast_bands(
         let cy = ry + hy
         if py0 < edge_y0 && top_x0 < top_x1 {
             skip_top_edge = true
-            blend_straight_edge_rows(mut fb, fb_w, top_x0, top_x1, py0, edge_y0, cy, hy, inv_scale, inv_2aa, has_border, bw, fill_srgb, brd_srgb)
+            blend_straight_edge_rows(mut fb, fb_w, top_x0, top_x1, py0, edge_y0, cy, hy, inv_scale, inv_2aa, border, bw, fill_srgb, brd_srgb)
         }
         if edge_y1 < py1 && bot_x0 < bot_x1 {
             skip_bot_edge = true
-            blend_straight_edge_rows(mut fb, fb_w, bot_x0, bot_x1, edge_y1, py1, cy, hy, inv_scale, inv_2aa, has_border, bw, fill_srgb, brd_srgb)
+            blend_straight_edge_rows(mut fb, fb_w, bot_x0, bot_x1, edge_y1, py1, cy, hy, inv_scale, inv_2aa, border, bw, fill_srgb, brd_srgb)
         }
         if has_center && in_y0 < in_y1 {
             skip_mid_rows = true
-            blend_straight_edge_cols(mut fb, fb_w, px0, in_x0, in_y0, in_y1, cx, hx, inv_scale, inv_2aa, has_border, bw, fill_srgb, brd_srgb)
-            blend_straight_edge_cols(mut fb, fb_w, in_x1, px1, in_y0, in_y1, cx, hx, inv_scale, inv_2aa, has_border, bw, fill_srgb, brd_srgb)
+            blend_straight_edge_cols(mut fb, fb_w, px0, in_x0, in_y0, in_y1, cx, hx, inv_scale, inv_2aa, border, bw, fill_srgb, brd_srgb)
+            blend_straight_edge_cols(mut fb, fb_w, in_x1, px1, in_y0, in_y1, cx, hx, inv_scale, inv_2aa, border, bw, fill_srgb, brd_srgb)
         }
     }
     QuadFastSkip { in_x0, in_x1, in_y0, in_y1, top_x0, top_x1, edge_y0, bot_x0, bot_x1, edge_y1, has_center, has_top, has_bot, skip_mid_rows, skip_top_edge, skip_bot_edge }
@@ -1024,7 +1056,7 @@ priv fn shade_quad_special(
 @overflow(wrap)
 @inline(always)
 priv fn shade_quad_px(
-    mut fb: Vec<u8>, idx: u64, kind: u32, squircle: bool, max_rad: f32, has_shadow: bool, has_border: bool, bw: f32,
+    mut fb: Vec<u8>, idx: u64, kind: u32, corner: CornerShape, max_rad: f32, shadow: ShadowMode, border: BorderMode, bw: f32,
     rx: f32, ry: f32, rw: f32, rh: f32, hx: f32, hy: f32, pt_x: f32, pt_y: f32, rel_x: f32, rel_y: f32,
     inv_2aa: f32, ccov: f32, r4: [f32; 4], sh4: [f32; 4], fill_lin: [f32; 4], sec_lin: [f32; 4],
     fill_srgb: [u8; 4], brd_srgb: [u8; 4],
@@ -1043,7 +1075,7 @@ priv fn shade_quad_px(
         return
     }
     let rad = corner_radius_at(rel_x, rel_y, r4[0u64], r4[1u64], r4[2u64], r4[3u64])
-    let d = sdf_rrect(rel_x, rel_y, hx, hy, rad, squircle)
+    let d = sdf_rrect(rel_x, rel_y, hx, hy, rad, corner)
     let fill_cov: f32 = if max_rad <= 0.01 {
         if std.f32.abs(rel_x) <= hx && std.f32.abs(rel_y) <= hy { 1.0 } else { 0.0 }
     } else {
@@ -1053,11 +1085,12 @@ priv fn shade_quad_px(
         shade_quad_special(mut fb, idx, kind, d, fill_cov, bw, inv_2aa, ccov, rx, ry, rw, rh, pt_x, pt_y, sh4[0u64], fill_lin, sec_lin, fill_srgb, brd_srgb)
         return
     }
-    if has_shadow {
-        let sa8 = scale_u8_cov(255u8, shadow_box_alpha(rel_x, rel_y - sh4[1u64], hx, hy, rad, sh4[0u64], max_rad <= 0.01) * sh4[3u64] * ccov)
+    let profile: ShadowProfile = if max_rad <= 0.01 { .Sharp } else { .Soft }
+    if shadow is .Shadowed {
+        let sa8 = scale_u8_cov(255u8, shadow_box_alpha(rel_x, rel_y - sh4[1u64], hx, hy, rad, sh4[0u64], profile) * sh4[3u64] * ccov)
         if sa8 > 0u8 { blend_bgra(mut fb, idx, 0u8, 0u8, 0u8, sa8) }
     }
-    let (ba, ra) = edge_fill_border_alphas(d, fill_cov, inv_2aa, has_border, bw, fill_srgb[3u64], brd_srgb[3u64])
+    let (ba, ra) = edge_fill_border_alphas(d, fill_cov, inv_2aa, border, bw, fill_srgb[3u64], brd_srgb[3u64])
     if ba > 0u8 { blend_bgra(mut fb, idx, fill_srgb[0u64], fill_srgb[1u64], fill_srgb[2u64], scale_u8_cov(ba, ccov)) }
     if ra > 0u8 { blend_bgra(mut fb, idx, brd_srgb[0u64], brd_srgb[1u64], brd_srgb[2u64], scale_u8_cov(ra, ccov)) }
 }
@@ -1090,11 +1123,15 @@ priv fn draw_quad(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Damage
     let has_shadow = q.kind == ui.engine.QUAD_RECT && sh4[0u64] > 0.01 && sh4[3u64] > 0.001
     let bw = max_f32(b4[0u64], 0.0)
     let has_border = bw > 0.01 && sec_lin[3u64] > 0.001
+    let squircle = (q.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
+    let corner_mode: CornerShape = if squircle { .Squircle } else { .Rounded }
+    let shadow_mode: ShadowMode = if has_shadow { .Shadowed } else { .Unshadowed }
+    let border_mode: BorderMode = if has_border { .Bordered } else { .Borderless }
     let fill_srgb = lin_premul_to_srgb_u8(fill_lin[0u64], fill_lin[1u64], fill_lin[2u64], fill_lin[3u64])
     let brd_srgb = lin_premul_to_srgb_u8(sec_lin[0u64], sec_lin[1u64], sec_lin[2u64], sec_lin[3u64])
 
     if q.kind == ui.engine.QUAD_RECT && max_rad <= 0.01 && !has_shadow && !rc.has_radii {
-        draw_sharp_quad(mut fb, fb_w, scale, rc, rx, ry, rw, rh, has_border, bw, fill_srgb, brd_srgb)
+        draw_sharp_quad(mut fb, fb_w, scale, rc, rx, ry, rw, rh, border_mode, bw, fill_srgb, brd_srgb)
         return
     }
     if q.kind == ui.engine.QUAD_RECT && !has_shadow && !has_border && fill_srgb[3u64] == 0u8 { return }
@@ -1113,12 +1150,11 @@ priv fn draw_quad(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Damage
     let hy = rh * 0.5
     let cx = rx + hx
     let cy = ry + hy
-    let squircle = (q.flags & ui.engine.QUAD_SQUIRCLE) != 0u32
     let stride = fb_w.to_u64() * 4u64
 
     let can_fast = q.kind == ui.engine.QUAD_RECT && !rc.has_radii && (!has_shadow || fill_srgb[3u64] == 255u8)
     let sk = if can_fast {
-        quad_fill_fast_bands(mut fb, fb_w, scale, inv_scale, aa, inv_2aa, rc, rx, ry, rw, rh, px0, py0, px1, py1, r4, has_shadow, has_border, bw, fill_srgb, brd_srgb)
+        quad_fill_fast_bands(mut fb, fb_w, scale, inv_scale, aa, inv_2aa, rc, rx, ry, rw, rh, px0, py0, px1, py1, r4, shadow_mode, border_mode, bw, fill_srgb, brd_srgb)
     } else {
         QuadFastSkip { in_x0: px1, in_x1: px0, in_y0: py1, in_y1: py0, top_x0: px1, top_x1: px0, edge_y0: py1, bot_x0: px1, bot_x1: px0, edge_y1: py0 }
     }
@@ -1143,7 +1179,7 @@ priv fn draw_quad(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Damage
             let ccov = clip_cov_at(rc, pt_x, pt_y, aa)
             if ccov > 0.0005 {
                 shade_quad_px(
-                    mut fb, row + px.to_u64() * 4u64, q.kind, squircle, max_rad, has_shadow, has_border, bw,
+                    mut fb, row + px.to_u64() * 4u64, q.kind, corner_mode, max_rad, shadow_mode, border_mode, bw,
                     rx, ry, rw, rh, hx, hy, pt_x, pt_y, pt_x - cx, rel_y, inv_2aa, ccov, r4, sh4, fill_lin, sec_lin, fill_srgb, brd_srgb,
                 )
             }
@@ -1233,9 +1269,13 @@ priv fn draw_tri(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: DamageR
 // --- StrokeInst rasterizer (line, quadratic Bezier, and circular arc) ---
 
 @inline(always)
-priv fn stroke_bounds(ctrl: [f32; 4], end_w: [f32; 4], is_arc: bool) -> (f32, f32, f32, f32) {
+priv fn stroke_geometry_of(kind: u32) -> StrokeGeometry {
+    if kind == ui.engine.STROKE_ARC { .Arc } else if kind == ui.engine.STROKE_LINE { .Line } else { .Quadratic }
+}
+
+priv fn stroke_bounds(ctrl: [f32; 4], end_w: [f32; 4], geometry: StrokeGeometry) -> (f32, f32, f32, f32) {
     let pad = max_f32(end_w[2u64], 0.0) + 2.0
-    if is_arc {
+    if geometry is .Arc {
         let r = end_w[0u64] + pad
         return (ctrl[0u64] - r, ctrl[1u64] - r, ctrl[0u64] + r, ctrl[1u64] + r)
     }
@@ -1268,9 +1308,12 @@ priv fn bezier_nearest_t(px: f32, py: f32, p0x: f32, p0y: f32, p1x: f32, p1y: f3
 
 @inline(always)
 priv fn stroke_eval_dist_t(
-    pt_x: f32, pt_y: f32, is_arc: bool, is_line: bool, round_cap: bool,
+    pt_x: f32, pt_y: f32, geometry: StrokeGeometry, cap: CapShape,
     ctrl: [f32; 4], end_w: [f32; 4], s0: f32, s1: f32, e0x: f32, e0y: f32, e1x: f32, e1y: f32, hw: f32, aa: f32,
 ) -> (bool, f32, f32) {
+    let is_arc = geometry is .Arc
+    let is_line = geometry is .Line
+    let round_cap = cap is .Round
     let p0x = ctrl[0u64]
     let p0y = ctrl[1u64]
     let d: f32 = 0.0
@@ -1323,9 +1366,10 @@ priv fn draw_stroke(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Dama
     let hw = end_w[2u64]
     if ink_srgb[3u64] == 0u8 || !(hw > 0.0) || !std.f32.is_finite(hw) { return }
 
-    let is_arc = meta[3u64] == ui.engine.STROKE_ARC
-    let is_line = meta[3u64] == ui.engine.STROKE_LINE
-    let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(ctrl, end_w, is_arc)
+    let geometry = stroke_geometry_of(meta[3u64])
+    let is_arc = geometry is .Arc
+    let is_line = geometry is .Line
+    let (lo_x, lo_y, hi_x, hi_y) = stroke_bounds(ctrl, end_w, geometry)
     let px0 = floor_px(lo_x * scale, rc.px0, rc.px1)
     let py0 = floor_px(lo_y * scale, rc.py0, rc.py1)
     let px1 = ceil_px(hi_x * scale, rc.px0, rc.px1)
@@ -1336,7 +1380,7 @@ priv fn draw_stroke(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Dama
     let s1 = arc[1u64]
     let feather = arc[2u64]
     let period = arc[3u64]
-    let round_cap = (meta[2u64] & ui.CAP_ROUND) != 0u32
+    let cap_mode: CapShape = if (meta[2u64] & ui.CAP_ROUND) != 0u32 { .Round } else { .Flat }
     let dashed = (meta[2u64] & ui.CAP_DASH) != 0u32 && period > 0.01
     let duty = meta[1u64].to_f32() / 255.0
     let (e0x, e0y) = if is_arc {
@@ -1368,7 +1412,7 @@ priv fn draw_stroke(mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: Dama
             let pt_x = (px.to_f32() + 0.5) * inv_scale
             let ccov = clip_cov_at(rc, pt_x, pt_y, clip_aa)
             if ccov <= 0.0005 { continue }
-            let (hit, d, t) = stroke_eval_dist_t(pt_x, pt_y, is_arc, is_line, round_cap, ctrl, end_w, s0, s1, e0x, e0y, e1x, e1y, hw, aa)
+            let (hit, d, t) = stroke_eval_dist_t(pt_x, pt_y, geometry, cap_mode, ctrl, end_w, s0, s1, e0x, e0y, e1x, e1y, hw, aa)
             if !hit { continue }
             let cov = ui.clamp01((hw + 0.5 * aa - d) / max_f32(aa, 1.0e-4)) * ccov
             if cov <= 0.002 || (dashed && std.f32.fract(t * total_len / period) > duty) { continue }
@@ -1820,29 +1864,29 @@ priv fn run_band(tr: ui.engine.TextRun) -> u32 {
 }
 
 @inline(always)
-priv fn mark_band(mut mask: [u32; 8], b: u32, mut max_b: u32, mut any: bool) {
+priv fn mark_band(mut mask: [u32; 8], b: u32, mut max_b: u32) {
     mask[(b >> 5u32).to_u64()] |= (1u32 << (b & 31u32))
     if b > max_b { max_b = b }
-    any = true
 }
 
 priv fn collect_layer_masks(
-    overlay: bool, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun],
+    layer: LayerKind, quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun],
     strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst],
     mut q_mask: [u32; 8], mut t_mask: [u32; 8], mut i_mask: [u32; 8], mut s_mask: [u32; 8], mut r_mask: [u32; 8],
 ) -> (bool, u32) {
+    let overlay = layer is .Overlay
     let max_b: u32 = 0u32
     let any = false
-    for q in quads { if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut q_mask, quad_band(q), mut max_b, mut any) } }
-    for t in tris { if ((std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut t_mask, tri_band(t), mut max_b, mut any) } }
-    for im in images { if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut i_mask, image_band(im), mut max_b, mut any) } }
-    for s in strokes { if ((std.simd.u32x4.to_array(s.meta)[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut s_mask, stroke_band(s), mut max_b, mut any) } }
-    for tr in runs { if ((tr.align & 128u8) != 0u8) == overlay { mark_band(mut r_mask, run_band(tr), mut max_b, mut any) } }
+    for q in quads { if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut q_mask, quad_band(q), mut max_b); any = true } }
+    for t in tris { if ((std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut t_mask, tri_band(t), mut max_b); any = true } }
+    for im in images { if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut i_mask, image_band(im), mut max_b); any = true } }
+    for s in strokes { if ((std.simd.u32x4.to_array(s.meta)[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay { mark_band(mut s_mask, stroke_band(s), mut max_b); any = true } }
+    for tr in runs { if ((tr.align & 128u8) != 0u8) == overlay { mark_band(mut r_mask, run_band(tr), mut max_b); any = true } }
     (any, max_b)
 }
 
 priv fn render_layer(
-    mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: DamageRect, overlay: bool,
+    mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: DamageRect, layer: LayerKind,
     quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], text_bytes: [u8],
     strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect],
     uploaded_images: Map<u64, UploadedImage>, fonts: font_raster.FaceSet, mut glyph_cache: font_raster.GlyphCache,
@@ -1853,34 +1897,40 @@ priv fn render_layer(
     let i_mask: [u32; 8] = [0u32; 8]
     let s_mask: [u32; 8] = [0u32; 8]
     let r_mask: [u32; 8] = [0u32; 8]
-    let (any, max_b) = collect_layer_masks(overlay, quads, tris, runs, strokes, images, mut q_mask, mut t_mask, mut i_mask, mut s_mask, mut r_mask)
+    let (any, max_b) = collect_layer_masks(layer, quads, tris, runs, strokes, images, mut q_mask, mut t_mask, mut i_mask, mut s_mask, mut r_mask)
     if !any { return }
 
     for band in 0u32..=max_b {
         let wi = (band >> 5u32).to_u64()
         let bit = 1u32 << (band & 31u32)
+        let presence = BandPresence {
+            quads: (q_mask[wi] & bit) != 0u32,
+            tris: (t_mask[wi] & bit) != 0u32,
+            images: (i_mask[wi] & bit) != 0u32,
+            strokes: (s_mask[wi] & bit) != 0u32,
+            runs: (r_mask[wi] & bit) != 0u32,
+        }
         render_layer_band(
-            mut fb, fb_w, fb_h, scale, dmg, overlay, band,
-            (q_mask[wi] & bit) != 0u32, (t_mask[wi] & bit) != 0u32, (i_mask[wi] & bit) != 0u32,
-            (s_mask[wi] & bit) != 0u32, (r_mask[wi] & bit) != 0u32,
+            mut fb, fb_w, fb_h, scale, dmg, layer, band, presence,
             quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf,
         )
     }
 }
 
 priv fn render_layer_band(
-    mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: DamageRect, overlay: bool, band: u32,
-    has_q: bool, has_t: bool, has_i: bool, has_s: bool, has_r: bool,
+    mut fb: Vec<u8>, fb_w: i32, fb_h: i32, scale: f32, dmg: DamageRect, layer: LayerKind, band: u32,
+    presence: BandPresence,
     quads: [ui.engine.QuadInst], tris: [ui.engine.TriInst], runs: [ui.engine.TextRun], text_bytes: [u8],
     strokes: [ui.engine.StrokeInst], images: [ui.engine.ImageInst], clips: [ui.engine.ClipRect],
     uploaded_images: Map<u64, UploadedImage>, fonts: font_raster.FaceSet, mut glyph_cache: font_raster.GlyphCache,
     mut glyphs_buf: Vec<font_raster.ShapedGlyph>, mut ell_buf: Vec<font_raster.ShapedGlyph>,
 ) {
-    if has_q { for q in quads { if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && quad_band(q) == band { draw_quad(mut fb, fb_w, fb_h, scale, dmg, q, clips) } } }
-    if has_t { for t in tris { if ((std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && tri_band(t) == band { draw_tri(mut fb, fb_w, fb_h, scale, dmg, t, clips) } } }
-    if has_i { for im in images { if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && image_band(im) == band { draw_image(mut fb, fb_w, fb_h, scale, dmg, im, clips, uploaded_images) } } }
-    if has_s { for s in strokes { if ((std.simd.u32x4.to_array(s.meta)[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && stroke_band(s) == band { draw_stroke(mut fb, fb_w, fb_h, scale, dmg, s, clips) } } }
-    if has_r { for tr in runs { if ((tr.align & 128u8) != 0u8) == overlay && run_band(tr) == band { draw_text_run(mut fb, fb_w, fb_h, scale, dmg, tr, text_bytes, clips, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf) } } }
+    let overlay = layer is .Overlay
+    if presence.quads { for q in quads { if ((q.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && quad_band(q) == band { draw_quad(mut fb, fb_w, fb_h, scale, dmg, q, clips) } } }
+    if presence.tris { for t in tris { if ((std.simd.u32x4.to_array(t.meta)[1u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && tri_band(t) == band { draw_tri(mut fb, fb_w, fb_h, scale, dmg, t, clips) } } }
+    if presence.images { for im in images { if ((im.flags & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && image_band(im) == band { draw_image(mut fb, fb_w, fb_h, scale, dmg, im, clips, uploaded_images) } } }
+    if presence.strokes { for s in strokes { if ((std.simd.u32x4.to_array(s.meta)[2u64] & ui.engine.QUAD_OVERLAY) != 0u32) == overlay && stroke_band(s) == band { draw_stroke(mut fb, fb_w, fb_h, scale, dmg, s, clips) } } }
+    if presence.runs { for tr in runs { if ((tr.align & 128u8) != 0u8) == overlay && run_band(tr) == band { draw_text_run(mut fb, fb_w, fb_h, scale, dmg, tr, text_bytes, clips, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf) } } }
 }
 
 priv fn has_opaque_fullscreen_base_quad(quads: [ui.engine.QuadInst], clips: [ui.engine.ClipRect], fb_w: i32, fb_h: i32, scale: f32, dmg: DamageRect) -> bool {
@@ -1936,8 +1986,8 @@ pub fn render_frame_damaged_rects(
         if !has_opaque_fullscreen_base_quad(quads, clips, fb_w, fb_h, eff_scale, eff_dmg) {
             fill_solid_rect_fast(mut fb, fb_w, eff_dmg.x, eff_dmg.y, eff_dmg.x + eff_dmg.w, eff_dmg.y + eff_dmg.h, 0u8, 0u8, 0u8, 255u8)
         }
-        render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, false, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
-        render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, true, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
+        render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, .Base, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
+        render_layer(mut fb, fb_w, fb_h, eff_scale, eff_dmg, .Overlay, quads, tris, runs, text_bytes, strokes, images, clips, uploaded_images, fonts, mut glyph_cache, mut glyphs_buf, mut ell_buf)
     }
 }
 

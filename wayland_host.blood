@@ -270,14 +270,18 @@ impl ui.engine.Backend for WaylandWindow {
     fn projects_paint() -> bool { false }
 }
 
+@derive(Copy, Eq)
+priv enum WindowMode { NativeOpen, HeadlessOpen, Unopened }
+
 priv fn build_wayland_window(
     wl_handle: u64,
-    headless: bool,
+    mode: WindowMode,
     width: u32,
     height: u32,
-    open_flag: bool,
     theme: ui.tokens.Theme,
 ) -> WaylandWindow needs { std.sys.Fs } {
+    let headless = mode is .HeadlessOpen
+    let open_flag = mode is .NativeOpen || mode is .HeadlessOpen
     let fonts = load_system_font_set()
     let text = FontText.from_font_set(fonts)
     WaylandWindow {
@@ -307,18 +311,18 @@ pub fn WaylandWindow.open(w: f32, h: f32, title: str, theme: ui.tokens.Theme) ->
     let rh = clamp_dim(if h > 0.0 { h.to_u64() } else { 720u64 }, 720u32)
     let tb = std.bytes.of_str(title)
     let wl = WaylandShm.open(rw.to_u64(), rh.to_u64(), tb.view_of(), 0u64)
-    if wl == 0u64 { return build_wayland_window(0u64, false, rw, rh, false, theme) }
+    if wl == 0u64 { return build_wayland_window(0u64, .Unopened, rw, rh, theme) }
     let sz = WaylandShm.get_size(wl)
     let sw = (sz >> 32u64).to_u32()
     let sh = (sz & 0xFFFFFFFFu64).to_u32()
-    build_wayland_window(wl, false, if sw > 0u32 { sw } else { rw }, if sh > 0u32 { sh } else { rh }, true, theme)
+    build_wayland_window(wl, .NativeOpen, if sw > 0u32 { sw } else { rw }, if sh > 0u32 { sh } else { rh }, theme)
 }
 
 /// Open an in-memory offscreen `WaylandWindow` (no Wayland socket required; ideal for CI tests).
 pub fn WaylandWindow.open_headless(w: f32, h: f32, theme: ui.tokens.Theme) -> WaylandWindow needs { std.sys.Fs } {
     let rw = clamp_dim(if w > 0.0 { w.to_u64() } else { 800u64 }, 800u32)
     let rh = clamp_dim(if h > 0.0 { h.to_u64() } else { 600u64 }, 600u32)
-    build_wayland_window(0u64, true, rw, rh, true, theme)
+    build_wayland_window(0u64, .HeadlessOpen, rw, rh, theme)
 }
 
 pub fn WaylandWindow.is_open(win: WaylandWindow) -> bool { win.open_flag }
