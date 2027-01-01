@@ -37,8 +37,8 @@ Lock {
       name: "font_raster"
       url: "https://github.com/adonm/blood-font.git"
       version: "0.2.5"
-      commit: "113b6221cab1098ff60dcde419fc57696c98d3ed"
-      hash: "blake3:060233bcc462ff8b26814e7aa774819ebead120030f96e7f005f0e210c4e1fa0"
+      commit: "6b21bde820eb0dd5de5b32860b86ba650a6d5cfc"
+      hash: "blake3:def460bceb1d00d95c60ae8c57056596c55226de68ee7e2083f5c19146fea62a"
       path: "pkg/font_raster"
       deps: ["image", "shape", "text.font", "woff"]
     }
@@ -153,8 +153,8 @@ Lock {
       name: "woff"
       url: "https://github.com/adonm/blood-font.git"
       version: "0.1.3"
-      commit: "113b6221cab1098ff60dcde419fc57696c98d3ed"
-      hash: "blake3:e975a24735a24284d73368c733c1b7814605d8508a96031962f98fe203dde4e0"
+      commit: "6b21bde820eb0dd5de5b32860b86ba650a6d5cfc"
+      hash: "blake3:46c0818c12cd8120bd370befd48cf7897cd9aa0684e3c57832d01446a016dfb9"
       path: "pkg/woff"
       deps: ["brotli"]
     }
