@@ -118,7 +118,7 @@ jobs:
       - name: Parse-don't-validate ratchet
         run: |
           python3 scripts/audit_parse.py --self-test
-          python3 scripts/audit_parse.py --repos blood-wayland-shm=. --check
+          python3 scripts/audit_parse.py --root . --repos blood-wayland-shm=. --check
 
       - name: Audit PR changes with bandage
         if: github.event_name == 'pull_request'

@@ -316,7 +316,7 @@ def analyze_repo(repo_path: Path) -> dict[str, int]:
     return total
 
 
-def _parse_repo_specs(specs: list[str], root: Path) -> list[tuple[str, Path]]:
+def _parse_repo_specs(specs: list[str], root: Path, explicit_root: bool = True) -> list[tuple[str, Path]]:
     result: list[tuple[str, Path]] = []
     for spec in specs:
         if "=" in spec:
@@ -326,15 +326,15 @@ def _parse_repo_specs(specs: list[str], root: Path) -> list[tuple[str, Path]]:
             raw_path = spec
             name = Path(raw_path).name
         path = Path(raw_path)
-        if not path.is_absolute():
+        if not path.is_absolute() and explicit_root:
             path = root / path
         result.append((name, path))
     return result
 
 
-def _repo_specs_for_mode(args, baseline: dict | None, root: Path) -> list[tuple[str, Path]]:
+def _repo_specs_for_mode(args, baseline: dict | None, root: Path, explicit_root: bool = True) -> list[tuple[str, Path]]:
     if args.repos:
-        return _parse_repo_specs(args.repos, root)
+        return _parse_repo_specs(args.repos, root, explicit_root)
     if baseline:
         names = list(baseline.keys())
     else:
@@ -408,8 +408,8 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--root",
-        default=str(Path(__file__).resolve().parent.parent.parent),
-        help="parent directory containing repos (default: repo's parent directory)",
+        default=None,
+        help="parent directory containing repos for default repo names and relative --repos (if omitted, relative --repos resolve against cwd)",
     )
     parser.add_argument(
         "--repos",
@@ -429,13 +429,14 @@ def main(argv: list[str] | None = None) -> int:
     if args.self_test:
         return _run_self_test()
 
-    root = Path(args.root)
+    explicit_root = args.root is not None
+    root = Path(args.root) if explicit_root else Path(__file__).resolve().parent.parent.parent
     baseline_path = Path(args.baseline)
     baseline = None
     if baseline_path.is_file():
         baseline = json.loads(baseline_path.read_text(encoding="utf-8"))
 
-    specs = _repo_specs_for_mode(args, baseline, root)
+    specs = _repo_specs_for_mode(args, baseline, root, explicit_root)
     report: dict[str, dict[str, int]] = {}
     try:
         for name, path in specs:
