@@ -45,21 +45,69 @@ pub fn DamageRect.clamp(r: DamageRect, fb_w: i32, fb_h: i32) -> DamageRect {
 
 pub const MAX_DAMAGE_RECTS: u32 = 16u32
 
-/// Up to 16 disjoint dirty rectangles for a single frame (fixed-size, zero hot-frame allocations).
-@derive(Eq)
-pub struct DamageSet {
-    pub count: u32 = 0u32
-    pub rects: [DamageRect; 16] = [DamageRect {}; 16]
+/// Opaque validated payload for a non-empty `DamageSet`: 1..=16 disjoint non-empty rectangles.
+@sealed
+@derive(Eq, Show)
+pub struct DamageRects {
+    priv count: u32 = 0u32
+    priv rects: [DamageRect; 16] = [DamageRect {}; 16]
 }
 
-pub fn DamageSet.empty() -> DamageSet { DamageSet {} }
-pub fn DamageSet.is_empty(s: DamageSet) -> bool { s.count == 0u32 }
+/// Typed dirty-region state replacing count-sentinel damage structs: `Empty` or a validated
+/// fixed-size `Rects` payload with at most 16 disjoint rectangles (zero hot-frame allocations).
+@derive(Eq, Show)
+pub enum DamageSet {
+    Empty,
+    Rects(DamageRects),
+}
+
+priv fn damage_set_unwrap(move s: DamageSet) -> DamageRects {
+    match s {
+        .Empty => DamageRects {},
+        .Rects(d) => d,
+    }
+}
+
+priv fn damage_set_wrap(move d: DamageRects) -> DamageSet {
+    if d.count == 0u32 { DamageSet.Empty } else { DamageSet.Rects(d) }
+}
+
+pub fn DamageSet.empty() -> DamageSet { DamageSet.Empty }
+pub fn DamageSet.is_empty(s: DamageSet) -> bool { s is .Empty }
+
+/// Number of disjoint dirty rectangles (0 for `Empty`).
+pub fn DamageSet.count(s: DamageSet) -> u32 {
+    match s {
+        .Empty => 0u32,
+        .Rects(d) => d.count,
+    }
+}
+
+/// Bounds-checked rectangle accessor (returns an empty rect out of range).
+pub fn DamageSet.rect_at(s: DamageSet, i: u64) -> DamageRect {
+    match s {
+        .Empty => DamageRect.empty(),
+        .Rects(d) => if i < d.count.to_u64() && i < MAX_DAMAGE_RECTS.to_u64() { d.rects[i] } else { DamageRect.empty() },
+    }
+}
+
+/// Build a normalized set from arbitrary candidate rectangles.
+pub fn DamageSet.from_rects(rects: [DamageRect]) -> DamageSet {
+    let out = DamageSet.empty()
+    for r in rects { out.add(r) }
+    out
+}
 
 /// Compatibility bounding box covering every damage rectangle in the set.
 pub fn DamageSet.union_rect(s: DamageSet) -> DamageRect {
-    let u = DamageRect.empty()
-    for i in 0u64..s.count.to_u64() { u = DamageRect.union(u, s.rects[i]) }
-    u
+    match s {
+        .Empty => DamageRect.empty(),
+        .Rects(d) => {
+            let u = DamageRect.empty()
+            for i in 0u64..d.count.to_u64() { u = DamageRect.union(u, d.rects[i]) }
+            u
+        },
+    }
 }
 
 priv fn rects_overlap_or_touch(a: DamageRect, b: DamageRect) -> bool {
@@ -73,23 +121,24 @@ priv fn rect_merge_cost(a: DamageRect, b: DamageRect) -> i64 {
     u.w.to_i64() * u.h.to_i64() - a.w.to_i64() * a.h.to_i64() - b.w.to_i64() * b.h.to_i64()
 }
 
-priv fn damage_set_remove_at(mut s: DamageSet, i: u64) {
-    let last = s.count.to_u64() - 1u64
-    for j in i..last { s.rects[j] = s.rects[j + 1u64] }
-    s.count -= 1u32
+priv fn damage_set_remove_at(mut d: DamageRects, i: u64) {
+    if d.count == 0u32 || i >= d.count.to_u64() { return }
+    let last = d.count.to_u64() - 1u64
+    for j in i..last { d.rects[j] = d.rects[j + 1u64] }
+    d.count -= 1u32
 }
 
-priv fn damage_set_compact(mut s: DamageSet) {
+priv fn damage_set_compact(mut d: DamageRects) {
     let changed = true
     while changed {
         changed = false
         let i: u64 = 0u64
-        while i < s.count.to_u64() {
+        while i < d.count.to_u64() {
             let j = i + 1u64
-            while j < s.count.to_u64() {
-                if rects_overlap_or_touch(s.rects[i], s.rects[j]) {
-                    s.rects[i] = DamageRect.union(s.rects[i], s.rects[j])
-                    damage_set_remove_at(mut s, j)
+            while j < d.count.to_u64() {
+                if rects_overlap_or_touch(d.rects[i], d.rects[j]) {
+                    d.rects[i] = DamageRect.union(d.rects[i], d.rects[j])
+                    damage_set_remove_at(mut d, j)
                     changed = true
                 } else {
                     j += 1u64
@@ -102,59 +151,72 @@ priv fn damage_set_compact(mut s: DamageSet) {
 
 pub fn DamageSet.add(mut s: DamageSet, r: DamageRect) {
     if r.is_empty() { return }
+    let d = damage_set_unwrap(move std.mem.replace(mut s, DamageSet.Empty))
     let pending = r
     let changed = true
     while changed {
         changed = false
-        for i in 0u64..s.count.to_u64() {
-            if rects_overlap_or_touch(pending, s.rects[i]) {
-                pending = DamageRect.union(pending, s.rects[i])
-                damage_set_remove_at(mut s, i)
+        for i in 0u64..d.count.to_u64() {
+            if rects_overlap_or_touch(pending, d.rects[i]) {
+                pending = DamageRect.union(pending, d.rects[i])
+                damage_set_remove_at(mut d, i)
                 changed = true
                 break
             }
         }
     }
-    if s.count < MAX_DAMAGE_RECTS {
-        s.rects[s.count.to_u64()] = pending
-        s.count += 1u32
+    if d.count < MAX_DAMAGE_RECTS {
+        d.rects[d.count.to_u64()] = pending
+        d.count += 1u32
+        s = damage_set_wrap(move d)
         return
     }
     let best: u64 = 0u64
-    let best_cost = rect_merge_cost(pending, s.rects[0u64])
-    for i in 1u64..s.count.to_u64() {
-        let cost = rect_merge_cost(pending, s.rects[i])
+    let best_cost = rect_merge_cost(pending, d.rects[0u64])
+    for i in 1u64..d.count.to_u64() {
+        let cost = rect_merge_cost(pending, d.rects[i])
         if cost < best_cost {
             best_cost = cost
             best = i
         }
     }
-    s.rects[best] = DamageRect.union(pending, s.rects[best])
-    damage_set_compact(mut s)
+    d.rects[best] = DamageRect.union(pending, d.rects[best])
+    damage_set_compact(mut d)
+    s = damage_set_wrap(move d)
 }
 
 pub fn DamageSet.clamp(s: DamageSet, fb_w: i32, fb_h: i32) -> DamageSet {
     let out = DamageSet.empty()
-    for i in 0u64..s.count.to_u64() {
-        let c = s.rects[i].clamp(fb_w, fb_h)
-        if !c.is_empty() { out.add(c) }
+    match s {
+        .Empty => (),
+        .Rects(d) => {
+            for i in 0u64..d.count.to_u64() {
+                let c = d.rects[i].clamp(fb_w, fb_h)
+                if !c.is_empty() { out.add(c) }
+            }
+        },
     }
     out
 }
 
 /// Pack rectangles as `[x, y, w, h] * count` into `out`; returns the packed rect count.
 pub fn DamageSet.pack_rects(s: DamageSet, mut out: [i32]) -> u64 {
-    let n = std.num.min(s.count.to_u64(), MAX_DAMAGE_RECTS.to_u64())
-    if out.len < n * 4u64 { return 0u64 }
-    for i in 0u64..n {
-        let r = s.rects[i]
-        let at = i * 4u64
-        out[at] = r.x
-        out[at + 1u64] = r.y
-        out[at + 2u64] = r.w
-        out[at + 3u64] = r.h
+    match s {
+        .Empty => 0u64,
+        .Rects(d) => {
+            let n = std.num.min(d.count.to_u64(), MAX_DAMAGE_RECTS.to_u64())
+            if out.len < n * 4u64 { return 0u64 }
+            for i in 0u64..n {
+                let r = d.rects[i]
+                let at = i * 4u64
+                out[at] = r.x
+                out[at + 1u64] = r.y
+                out[at + 2u64] = r.w
+                out[at + 3u64] = r.h
+            }
+            n
+        },
     }
-    n
 }
 
 @derive(Copy, Eq)
@@ -1868,8 +1930,8 @@ pub fn render_frame_damaged_rects(
     prewarm_frame_text(runs, text_bytes, clips, fb_w, fb_h, eff_scale, eff_set.union_rect(), fonts, mut glyph_cache)
     let glyphs_buf: Vec<font_raster.ShapedGlyph> = []
     let ell_buf: Vec<font_raster.ShapedGlyph> = []
-    for i in 0u64..eff_set.count.to_u64() {
-        let eff_dmg = eff_set.rects[i]
+    for i in 0u64..eff_set.count().to_u64() {
+        let eff_dmg = eff_set.rect_at(i)
         if eff_dmg.is_empty() { continue }
         if !has_opaque_fullscreen_base_quad(quads, clips, fb_w, fb_h, eff_scale, eff_dmg) {
             fill_solid_rect_fast(mut fb, fb_w, eff_dmg.x, eff_dmg.y, eff_dmg.x + eff_dmg.w, eff_dmg.y + eff_dmg.h, 0u8, 0u8, 0u8, 255u8)

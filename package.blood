@@ -4,6 +4,9 @@ Package {
     toolchain: "0.0.30"
     caps: [.Fs, .Clock]
     test_caps: [.Fs, .Clock, .Env]
+    test_deps: [
+        Dep { name: "verify", source: .Blood }
+    ]
     deps: [
         Dep {
             name: "font_raster"

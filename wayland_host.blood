@@ -594,3 +594,40 @@ pub fn WaylandWindow.close(mut win: WaylandWindow) needs { WaylandShm } {
     }
     win.open_flag = false
 }
+// --- Typed Wayland surface & status wrappers (preserve raw extern API above) ---
+
+/// Open a validated Wayland surface, mapping null/failed C handles to typed errors.
+pub fn SurfaceId.open(w: u64, h: u64, title: [u8], flags: u64) -> SurfaceId needs { WaylandShm } fails { WaylandError } {
+    if w == 0u64 || h == 0u64 { fail WaylandError.InvalidDimensions }
+    if w > MAX_FRAMEBUFFER_DIM.to_u64() || h > MAX_FRAMEBUFFER_DIM.to_u64() { fail WaylandError.DimensionOverflow }
+    let handle = WaylandShm.open(w, h, title, flags)
+    if handle == 0u64 { fail WaylandError.Unavailable }
+    SurfaceId.from_raw(handle)?
+}
+
+/// Present a validated BGRA8 `ARGB8888` framebuffer to a validated surface handle.
+pub fn SurfaceId.present(id: SurfaceId, fb: Framebuffer) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    if fb.format() != ShmFormat.Argb8888 { fail WaylandError.UnsupportedFormat }
+    WaylandError.check_status(WaylandShm.present(id.raw(), fb.pixels.view_of(), fb.width(), fb.height()))?
+}
+
+/// Set the surface title, reporting typed status errors.
+pub fn SurfaceId.set_title(id: SurfaceId, title: [u8]) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    WaylandError.check_status(WaylandShm.set_title(id.raw(), title))?
+}
+
+/// Post a typed input event to a live surface handle.
+pub fn SurfaceId.post_input(id: SurfaceId, ev: InputEvent) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    let wire = ev.to_wire()
+    WaylandError.check_status(WaylandShm.post_event(id.raw(), wire.kind, wire.mods, wire.a, wire.b))?
+}
+
+/// Close a validated surface handle (C close status `0` = success).
+pub fn SurfaceId.close(id: SurfaceId) needs { WaylandShm } fails { WaylandError } {
+    if !id.is_valid() { fail WaylandError.NullSurface }
+    if WaylandShm.close(id.raw()) != 0u64 { fail WaylandError.Protocol }
+}
+

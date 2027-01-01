@@ -56,15 +56,15 @@ priv fn clamp_u8_f64(v: f64) -> u8 {
 }
 
 @derive(Copy)
-priv struct CssClip { ok: bool = false, cx0: i32 = 0, cy0: i32 = 0, cx1: i32 = 0, cy1: i32 = 0, rect: DamageRect }
+priv struct CssClip { clip: Clip, cx0: i32 = 0, cy0: i32 = 0, cx1: i32 = 0, cy1: i32 = 0, rect: DamageRect }
 
 priv fn validate_css_clip(fb_len: u64, fb_w: u32, fb_h: u32, x: f32, y: f32, w: f32, h: f32, clip: DamageRect) -> CssClip {
-    let empty = CssClip { rect: DamageRect.empty() }
+    let empty = CssClip { clip: Clip.empty(), rect: DamageRect.empty() }
     if fb_w == 0u32 || fb_h == 0u32 || fb_len < fb_w.to_u64() * fb_h.to_u64() * 4u64 { return empty }
     if !std.f32.is_finite(x) || !std.f32.is_finite(y) || !std.f32.is_finite(w) || !std.f32.is_finite(h) || !(w > 0.0 && h > 0.0) { return empty }
     let c = clip.clamp(fb_w.to_i32(), fb_h.to_i32())
     if c.is_empty() { return empty }
-    CssClip { ok: true, cx0: c.x, cy0: c.y, cx1: c.x + c.w, cy1: c.y + c.h, rect: c }
+    CssClip { clip: Clip.from_damage(c), cx0: c.x, cy0: c.y, cx1: c.x + c.w, cy1: c.y + c.h, rect: c }
 }
 
 @inline(always)
@@ -356,7 +356,7 @@ priv fn prep_gradient_rect(
 ) -> GradSetup {
     if stops.len == 0u64 { return GradSetup {} }
     let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
-    if !c.ok { return GradSetup {} }
+    if c.clip.is_empty() { return GradSetup {} }
     let hx = w * 0.5
     let hy = h * 0.5
     let rad = if std.f32.is_finite(radius) && radius > 0.01 { min_f32(radius, min_f32(hx, hy)) } else { 0.0 }
@@ -668,7 +668,7 @@ pub fn fill_box_shadow(
     let ca = argb_a(color)
     if ca == 0u8 { return }
     let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
-    if !c.ok { return }
+    if c.clip.is_empty() { return }
     let blur = if std.f32.is_finite(blur_radius) && blur_radius > 0.0 { blur_radius } else { 0.0 }
     let hx = w * 0.5
     let hy = h * 0.5
@@ -697,7 +697,7 @@ pub fn fill_rounded_rect_corners(
     let (cr, cg, cb, ca) = argb_rgba(color)
     if ca == 0u8 { return }
     let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
-    if !c.ok { return }
+    if c.clip.is_empty() { return }
     let (tl, tr, br, bl) = normalize_corner_radii(w, h, radii)
     if max_f32(max_f32(tl, tr), max_f32(br, bl)) <= 0.01 {
         let (x0, y0, x1, y1) = rect_px_bounds(x, y, w, h, false, c)
@@ -869,7 +869,7 @@ pub fn stroke_rounded_rect_styled(
     let (cr, cg, cb, ca) = argb_rgba(color)
     if ca == 0u8 || !std.f32.is_finite(border_w) || !(border_w > 0.0) { return }
     let c = validate_css_clip(fb.len(), fb_w, fb_h, x, y, w, h, clip)
-    if !c.ok { return }
+    if c.clip.is_empty() { return }
     let hx = w * 0.5
     let hy = h * 0.5
     let bw = min_f32(border_w, min_f32(hx, hy))

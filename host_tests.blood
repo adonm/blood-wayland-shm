@@ -54,8 +54,8 @@ priv fn blend_glyph_row_scalar_ref(mut dst: [u8], alpha_row: [u8], fg_r: u8, fg_
 }
 
 priv fn point_in_damage_set(s: DamageSet, x: i32, y: i32) -> bool {
-    for i in 0u64..s.count.to_u64() {
-        let r = s.rects[i]
+    for i in 0u64..s.count().to_u64() {
+        let r = s.rect_at(i)
         if x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h { return true }
     }
     false
@@ -552,7 +552,7 @@ test "compositor: FrameDamageTracker tracks disjoint multi-rect damage avoiding 
     ]
     let tracker = FrameDamageTracker.new()
     let initial = diff_simple(mut tracker, w, h, quads.view_of(), no_runs, no_text)
-    assert initial.count == 1u32 && initial.union_rect() == DamageRect.full(w, h)
+    assert initial.count() == 1u32 && initial.union_rect() == DamageRect.full(w, h)
     let fb_inc: Vec<u8> = []
     let fb_full: Vec<u8> = []
     render_damaged_simple(mut fb_inc, w, h, initial, quads.view_of(), no_runs, no_text, fonts, mut cache)
@@ -563,10 +563,10 @@ test "compositor: FrameDamageTracker tracks disjoint multi-rect damage avoiding 
     quads_changed[1u64] = rect_quad(12.0, 12.0, 40.0, 24.0, 0u32, 4.0, 1.0, card_hover, brd)
     quads_changed[2u64] = rect_quad(410.0, 240.0, 48.0, 28.0, 0u32, 4.0, 1.0, card_hover, brd)
     let dmg = diff_simple(mut tracker, w, h, quads_changed.view_of(), no_runs, no_text)
-    assert dmg.count == 2u32 && tracker.rects().count == 2u32
-    for i in 0u64..dmg.count.to_u64() { assert dmg.rects[i].w <= 64 && dmg.rects[i].h <= 48 }
+    assert dmg.count() == 2u32 && tracker.rects().count() == 2u32
+    for i in 0u64..dmg.count().to_u64() { assert dmg.rect_at(i).w <= 64 && dmg.rect_at(i).h <= 48 }
     let u = dmg.union_rect()
-    assert u.w > 300 && u.h > 150 && dmg.rects[0u64].w < u.w && dmg.rects[1u64].w < u.w
+    assert u.w > 300 && u.h > 150 && dmg.rect_at(0u64).w < u.w && dmg.rect_at(1u64).w < u.w
 
     render_damaged_simple(mut fb_inc, w, h, dmg, quads_changed.view_of(), no_runs, no_text, fonts, mut cache)
     render_quads_runs(mut fb_full, w, h, quads_changed.view_of(), no_runs, no_text, fonts, mut cache)
@@ -578,13 +578,13 @@ test "compositor: FrameDamageTracker tracks disjoint multi-rect damage avoiding 
     let merged = DamageSet.empty()
     merged.add(DamageRect { x: 10, y: 10, w: 5, h: 5 })
     merged.add(DamageRect { x: 12, y: 12, w: 5, h: 5 })
-    assert merged.count == 1u32 && merged.union_rect() == DamageRect { x: 10, y: 10, w: 7, h: 7 }
+    assert merged.count() == 1u32 && merged.union_rect() == DamageRect { x: 10, y: 10, w: 7, h: 7 }
 
     let capped = DamageSet.empty()
     for i in 0u64..20u64 {
         capped.add(DamageRect { x: ((i * 37u64) % 900u64).to_i32() + 10, y: ((i * 53u64) % 700u64).to_i32() + 40, w: 4, h: 4 })
     }
-    assert capped.count == 16u32
+    assert capped.count() == 16u32
     for i in 0u64..20u64 {
         assert point_in_damage_set(capped, ((i * 37u64) % 900u64).to_i32() + 12, ((i * 53u64) % 700u64).to_i32() + 42)
     }
