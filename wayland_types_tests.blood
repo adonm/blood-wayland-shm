@@ -219,10 +219,11 @@ test "domain: InputWire and InputEvent total parse encode and host roundtrip" {
 
 test "domain: SurfaceId validates handles and typed wrappers fail closed" {
     let none = SurfaceId.none()
-    assert !none.is_valid() && none.raw() == 0u64
+    assert none.raw() == 0u64
+    assert (try SurfaceId.require(none)) is .Err(.NullSurface)
     assert (try SurfaceId.from_raw(0u64)) is .Err(.NullSurface)
     let id = SurfaceId.from_raw(7u64)?
-    assert id.is_valid() && id.raw() == 7u64
+    assert (try SurfaceId.require(id))? == id && id.raw() == 7u64
     assert (try SurfaceId.from_raw(42u64))? == (try SurfaceId.from_raw(42u64))?
 
     provide { std.sys.Host, WaylandShm } {

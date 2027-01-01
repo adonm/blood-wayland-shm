@@ -538,7 +538,12 @@ pub fn SurfaceId.from_raw(raw: u64) -> SurfaceId fails { WaylandError } {
 }
 
 pub fn SurfaceId.raw(id: SurfaceId) -> u64 { id.raw }
-pub fn SurfaceId.is_valid(id: SurfaceId) -> bool { id.raw != 0u64 }
+
+/// Require a live (non-zero) surface handle; fails with `NullSurface` for zero.
+pub fn SurfaceId.require(id: SurfaceId) -> SurfaceId fails { WaylandError } {
+    if id.raw == 0u64 { fail WaylandError.NullSurface }
+    id
+}
 
 /// Validated clip state replacing boolean `ok`/`active` sentinels; `Rect` invariants are
 /// normalized by constructors (`x0 < x1` and `y0 < y1` for every rect).

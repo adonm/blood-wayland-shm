@@ -607,27 +607,27 @@ pub fn SurfaceId.open(w: u64, h: u64, title: [u8], flags: u64) -> SurfaceId need
 
 /// Present a validated BGRA8 `ARGB8888` framebuffer to a validated surface handle.
 pub fn SurfaceId.present(id: SurfaceId, fb: Framebuffer) needs { WaylandShm } fails { WaylandError } {
-    if !id.is_valid() { fail WaylandError.NullSurface }
+    let live = id.require()?
     if fb.format() != ShmFormat.Argb8888 { fail WaylandError.UnsupportedFormat }
-    WaylandError.check_status(WaylandShm.present(id.raw(), fb.pixels.view_of(), fb.width(), fb.height()))?
+    WaylandError.check_status(WaylandShm.present(live.raw(), fb.pixels.view_of(), fb.width(), fb.height()))?
 }
 
 /// Set the surface title, reporting typed status errors.
 pub fn SurfaceId.set_title(id: SurfaceId, title: [u8]) needs { WaylandShm } fails { WaylandError } {
-    if !id.is_valid() { fail WaylandError.NullSurface }
-    WaylandError.check_status(WaylandShm.set_title(id.raw(), title))?
+    let live = id.require()?
+    WaylandError.check_status(WaylandShm.set_title(live.raw(), title))?
 }
 
 /// Post a typed input event to a live surface handle.
 pub fn SurfaceId.post_input(id: SurfaceId, ev: InputEvent) needs { WaylandShm } fails { WaylandError } {
-    if !id.is_valid() { fail WaylandError.NullSurface }
+    let live = id.require()?
     let wire = ev.to_wire()
-    WaylandError.check_status(WaylandShm.post_event(id.raw(), wire.kind, wire.mods, wire.a, wire.b))?
+    WaylandError.check_status(WaylandShm.post_event(live.raw(), wire.kind, wire.mods, wire.a, wire.b))?
 }
 
 /// Close a validated surface handle (C close status `0` = success).
 pub fn SurfaceId.close(id: SurfaceId) needs { WaylandShm } fails { WaylandError } {
-    if !id.is_valid() { fail WaylandError.NullSurface }
-    if WaylandShm.close(id.raw()) != 0u64 { fail WaylandError.Protocol }
+    let live = id.require()?
+    if WaylandShm.close(live.raw()) != 0u64 { fail WaylandError.Protocol }
 }
 
