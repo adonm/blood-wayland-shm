@@ -9,7 +9,7 @@ Package {
             name: "font_raster"
             source: .Git {
                 url: "https://github.com/adonm/blood-font.git"
-                rev: "a3789ff861ced723197af52d657332a91c1d1575"
+                rev: "8650cdecfab20458330122f82b2d28b3852f6290"
                 path: "pkg/font_raster"
             }
         }
