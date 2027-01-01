@@ -1,0 +1,11 @@
+{
+  "blood-wayland-shm": {
+    "all_raw_params": 92,
+    "bool_param_count": 1,
+    "bool_validators": 0,
+    "multi_bool_param_fns": 0,
+    "nul_sentinel_literals": 0,
+    "pub_bool_validators": 0,
+    "raw_boundary_params": 29
+  }
+}
