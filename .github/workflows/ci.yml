@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
 
 jobs:
   verify:
@@ -96,12 +96,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install bandage v0.2.0
+      - name: Install bandage v0.3.2
         run: |
           set -euo pipefail
           archive="bandage-linux-x86_64.tar.gz"
-          url="https://github.com/anveld-dev/bandage/releases/download/v0.2.0/${archive}"
-          sha256="43d508a6e057efebcef180f60c52d5eec6c434164974324547af03bab940138d"
+          url="https://github.com/anveld-dev/bandage/releases/download/v0.3.2/${archive}"
+          sha256="4da31f48cc2dc969cf232aa2c87f689bb8029cabb8216953aed4f25d2b51c78a"
           tmp="$(mktemp -d)"
           trap 'rm -rf "$tmp"' EXIT
           curl -fsSL "$url" -o "${tmp}/${archive}"
